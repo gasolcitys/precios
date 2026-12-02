@@ -42,6 +42,7 @@ jobs:
       - name: Descargar los precios y actualizar la lista
         env:
           ESPEJO_DIR: pub
+          MAX_DIAS_HIST: '30'   # días de histórico por ejecución: tras una caída larga, el histórico se completa en pocas horas
           FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}   # opcional: copia también en Firebase
         run: node espejo.mjs
 
