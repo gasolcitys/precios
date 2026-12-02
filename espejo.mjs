@@ -1,0 +1,276 @@
+// GasolCitys — COPIA DE RESPALDO de los precios oficiales (GitHub Actions, cada hora, sin dependencias).
+// © 2026 Beatriz Gil Moreno y Carlos Nieto Navas. Todos los derechos reservados.
+//
+// Para qué sirve: si el servicio de precios del Ministerio (ServiciosRESTCarburantes) se cae, como el 02/12/2026, la app
+// sigue enseñando precios oficiales recientes leyéndolos de aquí. Se ejecuta en el repositorio PÚBLICO gasolcitys/precios
+// (sin coste de minutos) y la lista se sirve con GitHub Pages: https://gasolcitys.github.io/precios/espejo-05.json.
+// Este fichero y motor/xls.mjs son el original: si se cambian, hay que copiarlos también en ese repositorio.
+//
+// Cada ejecución:
+//   1. Precios de hoy de TODA España. Primero el servicio REST del Ministerio (una sola descarga); si no responde, el
+//      listado horario del Geoportal de gasolineras, que es del mismo Ministerio pero de otro servidor
+//      (preciosEESS_es.xls). Se publica un fichero compacto por provincia: espejo-CC.json.
+//      Si las dos fuentes fallan, NO se toca nada: se queda la última copia buena.
+//   2. Histórico para la previsión: espejoh-CC.json con 63 días seguidos y 4 muestras por mes (días 3, 10, 17 y 24)
+//      desde enero de 2025 (gasolina 95, diésel, gasolina 98 y diésel premium), lo mismo que la app descarga día a día.
+//      Se completa poco a poco (unos días por ejecución) con el histórico oficial del Ministerio.
+//   3. espejo-estado.json: fecha y fuente de la última copia y días que ya tiene el histórico.
+//
+// Variables de entorno:
+//   ESPEJO_DIR                carpeta donde se leen y escriben los ficheros (la que publica GitHub Pages)
+//   FIREBASE_SERVICE_ACCOUNT  (opcional) JSON de la cuenta de servicio: publica además en Firebase (colección «public»).
+//                             Sin ESPEJO_DIR, Firebase es el único destino.
+//   MAX_DIAS_HIST             días de histórico que se descargan en cada ejecución (8 por defecto; 0 = ninguno)
+//   MINISTERIO_TLS_LAXO=1     solo si el servidor del Ministerio da error de certificado
+//   MINISTERIO_URL, GEOPORTAL_URL, FIRESTORE_URL, TOKEN_URL, HOY (AAAA-MM-DD)   (pruebas) otras direcciones y fechas
+import fs from 'node:fs';
+import path from 'node:path';
+import https from 'node:https';
+import http from 'node:http';
+import zlib from 'node:zlib';
+import crypto from 'node:crypto';
+import { leerXls } from './xls.mjs';
+
+const env = process.env;
+const URLS = {
+  ministerio: env.MINISTERIO_URL || 'https://sedeaplicaciones.minetur.gob.es/ServiciosRESTCarburantes/PreciosCarburantes/',
+  geoportal: env.GEOPORTAL_URL || 'https://geoportalgasolineras.es/geoportal/',
+  token: env.TOKEN_URL || 'https://oauth2.googleapis.com/token',
+  firestore: env.FIRESTORE_URL || 'https://firestore.googleapis.com/v1/'
+};
+const DIR = env.ESPEJO_DIR ? path.resolve(env.ESPEJO_DIR) : null;
+const MAX_HIST = env.MAX_DIAS_HIST != null && env.MAX_DIAS_HIST !== '' ? +env.MAX_DIAS_HIST : 8;
+const DIARIOS = 63, MUESTRAS = [3, 10, 17, 24], DESDE_MES = '2025-01', LIMITE = 950000;
+const log = (...a) => console.log(new Date().toISOString().slice(11, 19), ...a);
+const aviso = m => { log('AVISO:', m); if (env.GITHUB_ACTIONS) console.log('::warning::' + m); };
+
+// ---------- HTTP (con gzip) ----------
+function request(url, { method = 'GET', headers = {}, body = null, laxo = false, timeout = 60000 } = {}) {
+  return new Promise((resolve, reject) => {
+    const u = new URL(url), mod = u.protocol === 'http:' ? http : https;
+    const req = mod.request(u, { method, headers: Object.assign({ 'User-Agent': 'GasolCitys/1.0 (+https://gasolcitys.netlify.app)', Accept: 'application/json, */*', 'Accept-Encoding': 'gzip, deflate' }, headers), rejectUnauthorized: !laxo, timeout }, res => {
+      if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) { res.resume(); return resolve(request(new URL(res.headers.location, url).href, { method, headers, body, laxo, timeout })); }
+      const chunks = []; res.on('data', c => chunks.push(c));
+      res.on('end', () => {
+        let buf = Buffer.concat(chunks);
+        try { const ce = res.headers['content-encoding']; if (ce === 'gzip') buf = zlib.gunzipSync(buf); else if (ce === 'deflate') buf = zlib.inflateSync(buf); } catch (e) { return reject(e); }
+        if (res.statusCode >= 400) reject(Object.assign(new Error(res.statusCode + ' ' + url.split('?')[0] + ' ' + buf.toString('utf8', 0, 160).replace(/\s+/g, ' ')), { status: res.statusCode }));
+        else resolve(buf);
+      });
+    });
+    req.on('timeout', () => req.destroy(new Error('tiempo agotado ' + url.split('?')[0])));
+    req.on('error', reject);
+    if (body) req.write(body);
+    req.end();
+  });
+}
+async function getJSON(url, opts) {
+  try { return JSON.parse((await request(url, opts)).toString('utf8')); }
+  catch (e) {
+    if (/certificate|CERT|self.signed|issuer/i.test(e.message) && env.MINISTERIO_TLS_LAXO === '1' && url.startsWith(URLS.ministerio)) return JSON.parse((await request(url, Object.assign({}, opts, { laxo: true }))).toString('utf8'));
+    throw e;
+  }
+}
+
+// ---------- fechas (hora de Madrid) ----------
+const partesMadrid = t => Object.fromEntries(new Intl.DateTimeFormat('en-CA', { timeZone: 'Europe/Madrid', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false }).formatToParts(new Date(t)).map(x => [x.type, x.value]));
+const HOY = env.HOY || (p => `${p.year}-${p.month}-${p.day}`)(partesMadrid(Date.now()));
+const addDays = (k, n) => { const d = new Date(k + 'T12:00:00Z'); d.setUTCDate(d.getUTCDate() + n); return d.toISOString().slice(0, 10); };
+// «02/12/2026 21:35:12» (hora de Madrid) → milisegundos
+function epochMadrid(s) {
+  const m = /^(\d{1,2})\/(\d{1,2})\/(\d{4})\s+(\d{1,2}):(\d{2})(?::(\d{2}))?/.exec(s || ''); if (!m) return 0;
+  const guess = Date.UTC(+m[3], +m[2] - 1, +m[1], +m[4], +m[5], +(m[6] || 0)), p = partesMadrid(guess);
+  const off = Date.UTC(+p.year, +p.month - 1, +p.day, +p.hour % 24, +p.minute) - Math.floor(guess / 60000) * 60000;
+  return guess - off;
+}
+
+// ---------- Firebase (Firestore REST con cuenta de servicio) o carpeta local ----------
+const b64u = b => Buffer.from(b).toString('base64').replace(/=/g, '').replace(/\+/g, '-').replace(/\//g, '_');
+let SA = null, TOK = null;
+async function token() {
+  if (TOK) return TOK;
+  const now = Math.floor(Date.now() / 1000);
+  const unsigned = b64u(JSON.stringify({ alg: 'RS256', typ: 'JWT' })) + '.' + b64u(JSON.stringify({ iss: SA.client_email, scope: 'https://www.googleapis.com/auth/datastore', aud: URLS.token, iat: now, exp: now + 3600 }));
+  const sig = crypto.createSign('RSA-SHA256').update(unsigned).sign(SA.private_key);
+  const res = JSON.parse((await request(URLS.token, { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: 'grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&assertion=' + unsigned + '.' + b64u(sig) })).toString('utf8'));
+  return (TOK = res.access_token);
+}
+const docUrl = n => `${URLS.firestore}projects/${SA.project_id}/databases/(default)/documents/public/${n}`;
+async function leer(nombre) {
+  if (DIR) { try { return JSON.parse(fs.readFileSync(path.join(DIR, nombre + '.json'), 'utf8')); } catch (e) { return null; } }
+  try { const j = JSON.parse((await request(docUrl(nombre), { headers: { Authorization: 'Bearer ' + await token() } })).toString('utf8')); return j.fields && j.fields.json ? JSON.parse(j.fields.json.stringValue) : null; }
+  catch (e) { if (e.status === 404) return null; throw e; }
+}
+async function escribir(nombre, obj) {
+  const json = JSON.stringify(obj);
+  if (json.length > LIMITE) throw new Error(nombre + ' demasiado grande: ' + json.length);
+  if (DIR) { fs.mkdirSync(DIR, { recursive: true }); fs.writeFileSync(path.join(DIR, nombre + '.json'), json); }
+  if (SA) {
+    try { await request(docUrl(nombre), { method: 'PATCH', headers: { Authorization: 'Bearer ' + await token(), 'Content-Type': 'application/json' }, body: JSON.stringify({ fields: { json: { stringValue: json }, generado: { timestampValue: new Date().toISOString() } } }) }); }
+    catch (e) { if (!DIR) throw e; log('  Firebase no ha guardado', nombre + ':', e.message.slice(0, 80)); } // la lista de GitHub ya está guardada
+  }
+  return json.length;
+}
+async function enParalelo(items, n, fn) { let i = 0; await Promise.all(Array.from({ length: Math.min(n, items.length) }, async () => { while (i < items.length) { const x = items[i++]; await fn(x); } })); }
+
+// ---------- formato compacto ----------
+// Documento de hoy: { v, cc, fecha, ts, t, fuente, f: [carburantes], s: [[id, rótulo, dirección, CP, municipio, lat, lon, horario, venta, [precios en milésimas, 0 = no vende]]] }
+// Los carburantes van con el nombre oficial normalizado (sin «Precio », sin tildes, en minúsculas): la app los traduce igual que la respuesta del Ministerio.
+const norm = s => String(s || '').normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase().replace(/\s+/g, ' ').trim();
+const ALIAS = { bgnc: 'biogas natural comprimido', bgnl: 'biogas natural licuado' }; // así se llaman en el listado del Geoportal
+const campo = k => { const n = norm(k.replace(/^precio\s+/i, '')); return ALIAS[n] || n; };
+const num = s => s === '' || s == null ? NaN : typeof s === 'number' ? s : parseFloat(String(s).replace(',', '.'));
+const mil = v => v > 0 && v < 20 ? Math.round(v * 1000) : 0;
+const cp2 = s => String(s || '').trim().padStart(5, '0').slice(0, 2);
+function docProvincia(cc, filas, fecha, fuente, t) {
+  const usados = new Set(); filas.forEach(r => Object.keys(r.p).forEach(k => usados.add(k)));
+  const f = Array.from(usados).sort();
+  const s = filas.sort((a, b) => a.id - b.id).map(r => { const p = f.map(k => r.p[k] || 0); while (p.length && !p[p.length - 1]) p.pop(); return [r.id, r.rot, r.dir, r.cp, r.mun, r.lat, r.lon, r.hor, r.venta, p]; });
+  return { v: 1, cc, fecha, ts: epochMadrid(fecha), t, fuente, f, s };
+}
+const okCoord = (lat, lon) => lat > 27 && lat < 44.5 && lon > -18.5 && lon < 4.6;
+const r6 = v => Math.round(v * 1e6) / 1e6;
+
+// ---------- 1a. servicio REST del Ministerio (toda España en una descarga) ----------
+async function desdeRest() {
+  const t = Date.now(), j = await getJSON(URLS.ministerio + 'EstacionesTerrestres/', { timeout: 180000 });
+  const lista = j && j.ListaEESSPrecio; if (!Array.isArray(lista)) throw new Error('respuesta no válida');
+  const porProv = {};
+  lista.forEach(e => {
+    const p = {}; Object.keys(e).forEach(k => { if (/^precio /i.test(k)) { const v = mil(num(e[k])); if (v) p[campo(k)] = v; } });
+    const lat = num(e.Latitud), lon = num(e['Longitud (WGS84)']); if (!Object.keys(p).length) return;
+    const cc = String(e.IDProvincia || cp2(e['C.P.'])).padStart(2, '0');
+    (porProv[cc] || (porProv[cc] = [])).push({ id: +e.IDEESS, rot: (e['Rótulo'] || '').trim(), dir: (e['Dirección'] || '').trim(), cp: (e['C.P.'] || '').trim(), mun: (e.Municipio || e.Localidad || '').trim(), lat: okCoord(lat, lon) ? r6(lat) : 0, lon: okCoord(lat, lon) ? r6(lon) : 0, hor: (e.Horario || '').trim(), venta: (e['Tipo Venta'] || 'P').trim(), p });
+  });
+  return { fecha: j.Fecha || '', fuente: 'ministerio', t, porProv };
+}
+
+// ---------- 1b. listado horario del Geoportal (si el REST no responde) ----------
+// El listado no trae el código de cada gasolinera: se reconoce por sus coordenadas (las mismas en las dos fuentes)
+// con las copias anteriores; si una provincia no tiene copia, se piden sus gasolineras al buscador del Geoportal.
+async function idsGeoportal(cc) {
+  const j = await getJSON(URLS.geoportal + 'rest/busquedaEstaciones', { method: 'POST', headers: { 'Content-Type': 'application/json; charset=UTF-8' }, body: JSON.stringify({ tipoEstacion: 'EESS', idProvincia: cc }), timeout: 60000 });
+  return (j.estaciones || []).map(x => x.estacion).filter(Boolean).map(e => ({ id: +e.id, lat: +e.coordenadaY_dec, lon: +e.coordenadaX_dec, dir: e.direccion || '' }));
+}
+async function desdeGeoportal(estado) {
+  const t = Date.now(), rows = leerXls(await request(URLS.geoportal + 'resources/files/preciosEESS_es.xls', { timeout: 180000 }));
+  const fechaRow = rows.find(r => r && /^fecha/i.test(String(r[0] || ''))), fecha = fechaRow ? String(fechaRow[1] || '').trim() : '';
+  const hi = rows.findIndex(r => r && r[0] === 'Provincia'); if (hi < 0) throw new Error('listado del Geoportal sin cabecera');
+  const H = rows[hi].map(x => String(x || '').trim()), col = n => H.findIndex(h => norm(h) === norm(n));
+  const C = { cp: col('Código postal'), dir: col('Dirección'), mun: col('Municipio'), loc: col('Localidad'), lon: col('Longitud'), lat: col('Latitud'), rot: col('Rótulo'), venta: col('Tipo venta'), hor: col('Horario') };
+  if (Object.values(C).some(i => i < 0)) throw new Error('listado del Geoportal con columnas desconocidas');
+  const precios = H.map((h, i) => /^precio /i.test(h) ? [i, campo(h)] : null).filter(Boolean);
+  const ts = epochMadrid(fecha);
+  if (estado && estado.ts && ts && ts <= estado.ts) throw new Error('el listado del Geoportal (' + fecha + ') no es más nuevo que la copia guardada (' + estado.fecha + ')');
+  const datos = rows.slice(hi + 1).filter(r => r && r[C.cp] != null).map(r => {
+    const p = {}; precios.forEach(([i, k]) => { const v = mil(num(r[i])); if (v) p[k] = v; });
+    const lat = num(r[C.lat]), lon = num(r[C.lon]);
+    return { cc: cp2(r[C.cp]), rot: String(r[C.rot] || '').trim(), dir: String(r[C.dir] || '').trim(), cp: String(r[C.cp] || '').trim().padStart(5, '0'), mun: String(r[C.mun] || r[C.loc] || '').trim(), lat: okCoord(lat, lon) ? r6(lat) : 0, lon: okCoord(lat, lon) ? r6(lon) : 0, hor: String(r[C.hor] || '').trim(), venta: String(r[C.venta] || 'P').trim(), p };
+  }).filter(x => Object.keys(x.p).length && x.lat);
+  log('Geoportal:', datos.length, 'gasolineras con precio, listado del', fecha);
+  // Códigos: coordenadas → gasolineras conocidas
+  const provs = Array.from(new Set(datos.map(d => d.cc))).sort(), mapa = {}, key = (a, b) => a.toFixed(5) + ',' + b.toFixed(5);
+  const add = (cc, x) => { if (!(x.id > 0) || !x.lat) return; const k = key(x.lat, x.lon); (mapa[k] || (mapa[k] = [])).push({ id: x.id, dir: norm(x.dir) }); };
+  let sinCopia = [];
+  await enParalelo(provs, 6, async cc => { const prev = await leer('espejo-' + cc); if (prev && prev.s) prev.s.forEach(r => add(cc, { id: r[0], lat: r[5], lon: r[6], dir: r[2] })); else sinCopia.push(cc); });
+  if (sinCopia.length) { log('Sin copia anterior en', sinCopia.length, 'provincias: se piden sus gasolineras al Geoportal'); await enParalelo(sinCopia, 3, async cc => { try { (await idsGeoportal(cc)).forEach(x => add(cc, x)); } catch (e) { log('  Geoportal', cc, e.message.slice(0, 80)); } }); }
+  const porProv = {}, usados = new Set(); let sinId = 0;
+  datos.forEach(d => {
+    const c = (mapa[key(d.lat, d.lon)] || []).filter(x => !usados.has(x.id)); if (!c.length) { sinId++; return; }
+    const m = c.length > 1 ? (c.find(x => x.dir === norm(d.dir)) || c[0]) : c[0]; usados.add(m.id);
+    (porProv[d.cc] || (porProv[d.cc] = [])).push(Object.assign({ id: m.id }, d));
+  });
+  if (sinId) log('Gasolineras del listado sin código reconocido (no se publican):', sinId);
+  return { fecha, fuente: 'geoportal', t, porProv };
+}
+
+// ---------- 2. histórico ----------
+const PF = ['gasolina 95 e5', 'gasoleo a', 'gasolina 98 e5', 'gasoleo premium'];
+function diasNecesarios() {
+  const out = new Set();
+  for (let i = 1; i <= DIARIOS; i++) out.add(addDays(HOY, -i));
+  const sig = m => { const [y, mm] = m.split('-').map(Number); return mm === 12 ? (y + 1) + '-01' : y + '-' + String(mm + 1).padStart(2, '0'); };
+  for (let m = DESDE_MES; m <= HOY.slice(0, 7); m = sig(m))
+    MUESTRAS.forEach(d => { const k = m + '-' + String(d).padStart(2, '0'); if (k < HOY) out.add(k); });
+  return Array.from(out).sort();
+}
+// { ids: [códigos], d: { día: 'cambios' } }: cada día guarda solo lo que cambia respecto al anterior.
+// Celdas = gasolinera × 4 carburantes, en milésimas (0 = sin precio). Cada cambio es «salto:diferencia» en base 36
+// (sin «salto:» si es la celda siguiente). La app lo descodifica en D.histEspejo (src/data.js).
+function codificar(dias) {
+  const keys = Object.keys(dias).sort(), ids = Array.from(new Set(keys.flatMap(k => Object.keys(dias[k]).map(Number)))).sort((a, b) => a - b);
+  const prev = new Array(ids.length * 4).fill(0), d = {};
+  keys.forEach(k => {
+    const row = dias[k], out = []; let gap = 0;
+    ids.forEach((id, i) => { const v = row[id] || []; for (let j = 0; j < 4; j++) { const x = mil(v[j]), c = i * 4 + j, dl = x - prev[c]; if (dl) { out.push((gap ? gap.toString(36) + ':' : '') + dl.toString(36)); gap = 0; prev[c] = x; } else gap++; } });
+    d[k] = out.join(',');
+  });
+  return { ids, d };
+}
+function descodificar(h) {
+  const out = {}; if (!h || !h.ids || !h.d) return out;
+  const cur = new Array(h.ids.length * 4).fill(0);
+  Object.keys(h.d).sort().forEach(k => {
+    let pos = 0; if (h.d[k]) h.d[k].split(',').forEach(tok => { const c = tok.indexOf(':'); if (c >= 0) { pos += parseInt(tok.slice(0, c), 36); tok = tok.slice(c + 1); } cur[pos] += parseInt(tok, 36); pos++; });
+    const row = {}; h.ids.forEach((id, i) => { const v = cur.slice(i * 4, i * 4 + 4); if (v.some(Boolean)) row[id] = v.map(x => x ? x / 1000 : null); });
+    out[k] = row;
+  });
+  return out;
+}
+async function historico(estado) {
+  const need = diasNecesarios(), tiene = new Set(estado.dias || []);
+  const falta = need.filter(k => !tiene.has(k)).reverse().slice(0, MAX_HIST);
+  if (!falta.length) { log('Histórico: completo (' + tiene.size + ' días)'); return; }
+  const nuevos = {}; // día → { provincia → fila }
+  for (const k of falta) {
+    try {
+      const j = await getJSON(URLS.ministerio + `EstacionesTerrestresHist/${k.slice(8, 10)}-${k.slice(5, 7)}-${k.slice(0, 4)}`, { timeout: 180000 }), porProv = {};
+      (j.ListaEESSPrecio || []).forEach(e => { const p = {}; Object.keys(e).forEach(f => { if (/^precio /i.test(f)) { const v = num(e[f]); if (v > 0) p[campo(f)] = Math.round(v * 1000) / 1000; } }); const r = PF.map(f => p[f] || null); if (!r.some(Boolean)) return; const cc = String(e.IDProvincia || cp2(e['C.P.'])).padStart(2, '0'); (porProv[cc] || (porProv[cc] = {}))[+e.IDEESS] = r; });
+      if (Object.keys(porProv).length) { nuevos[k] = porProv; log('Histórico', k, Object.values(porProv).reduce((a, r) => a + Object.keys(r).length, 0), 'gasolineras'); }
+    } catch (e) { log('Histórico', k, 'no disponible:', e.message.slice(0, 90)); if (e.status >= 500) break; } // Ministerio caído: se reintentará
+  }
+  const dias = Object.keys(nuevos); if (!dias.length) return;
+  const provs = Array.from(new Set(dias.flatMap(k => Object.keys(nuevos[k])))).sort();
+  await enParalelo(provs, 6, async cc => {
+    const h = descodificar(await leer('espejoh-' + cc)), keep = new Set(need);
+    dias.forEach(k => { if (nuevos[k][cc]) h[k] = nuevos[k][cc]; });
+    Object.keys(h).forEach(k => { if (!keep.has(k)) delete h[k]; });
+    let doc = Object.assign({ v: 1, cc, t: Date.now() }, codificar(h));
+    // Si no cabe en un documento (máx. 1 MB), se quitan las muestras mensuales más antiguas: la app las pedirá al Ministerio.
+    while (JSON.stringify(doc).length > LIMITE) { const old = Object.keys(h).sort()[0]; delete h[old]; doc = Object.assign({ v: 1, cc, t: Date.now() }, codificar(h)); }
+    await escribir('espejoh-' + cc, doc);
+  });
+  estado.dias = Array.from(new Set([...(estado.dias || []).filter(k => need.includes(k)), ...dias])).sort();
+  log('Histórico: añadidos', dias.length, 'días ·', estado.dias.length, 'de', need.length, 'en la copia');
+}
+
+// ---------- programa principal ----------
+(async () => {
+  // Sin carpeta ni secreto no hay dónde publicar: se avisa en el registro, pero sin marcar error (no llegan correos cada hora).
+  if (env.FIREBASE_SERVICE_ACCOUNT) SA = JSON.parse(env.FIREBASE_SERVICE_ACCOUNT);
+  if (!DIR && !SA) { aviso('Sin ESPEJO_DIR ni secreto FIREBASE_SERVICE_ACCOUNT: la copia de respaldo no se publica.'); return; }
+  log('GasolCitys · copia de respaldo de precios ·', HOY, [DIR && 'carpeta ' + DIR, SA && 'Firebase'].filter(Boolean).join(' + '));
+  const estado = (await leer('espejo-estado')) || {};
+  let hoy = null;
+  try { hoy = await desdeRest(); log('Ministerio (REST):', Object.values(hoy.porProv).reduce((a, l) => a + l.length, 0), 'gasolineras ·', hoy.fecha); }
+  catch (e) { log('Ministerio (REST) no responde:', e.message.slice(0, 120)); }
+  if (!hoy) { try { hoy = await desdeGeoportal(estado); } catch (e) { log('Geoportal no disponible:', e.message.slice(0, 160)); } }
+  const total = hoy ? Object.values(hoy.porProv).reduce((a, l) => a + l.length, 0) : 0;
+  if (!hoy || total < 5000 || Object.keys(hoy.porProv).length < 45) {
+    aviso('Sin precios nuevos (' + total + ' gasolineras): se mantiene la copia del ' + (estado.fecha || '—') + '.');
+  } else {
+    const prevN = estado.prov || {}, nuevoN = Object.assign({}, prevN); let n = 0, kb = 0;
+    await enParalelo(Object.keys(hoy.porProv).sort(), 6, async cc => {
+      const filas = hoy.porProv[cc];
+      if (prevN[cc] && filas.length < prevN[cc] * 0.5) { log('  ' + cc + ': solo', filas.length, 'de', prevN[cc], 'gasolineras: se mantiene la copia anterior'); return; }
+      const bytes = await escribir('espejo-' + cc, docProvincia(cc, filas, hoy.fecha, hoy.fuente, hoy.t)); kb += bytes / 1024; nuevoN[cc] = filas.length; n++;
+    });
+    Object.assign(estado, { v: 1, fecha: hoy.fecha, ts: epochMadrid(hoy.fecha), t: hoy.t, fuente: hoy.fuente, prov: nuevoN });
+    log('Publicadas', n, 'provincias ·', total, 'gasolineras ·', Math.round(kb), 'KB · fuente:', hoy.fuente);
+  }
+  try { if (MAX_HIST > 0) await historico(estado); } catch (e) { log('Histórico con error:', e.message.slice(0, 160)); }
+  estado.revisado = new Date().toISOString();
+  await escribir('espejo-estado', estado);
+  log('Hecho.');
+})().catch(e => { console.error('ERROR:', e); process.exit(1); });
+

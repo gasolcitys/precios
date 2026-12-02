@@ -1,0 +1,79 @@
+# GasolCitys — lista de precios de respaldo (repositorio PÚBLICO gasolcitys/precios, fichero .github/workflows/lista.yml).
+# Copia de este fichero: motor/repo-precios/lista.yml en el repositorio de la app.
+#
+# Cada hora descarga los precios oficiales de todas las gasolineras de España (motor espejo.mjs) y los publica con
+# GitHub Pages en https://gasolcitys.github.io/precios/ . La app solo los lee si el servicio del Ministerio no responde.
+# Al ser un repositorio público, GitHub Actions y Pages no tienen coste.
+# La última lista se guarda en la rama «datos» (un único commit que se sustituye cada vez: el repositorio no crece).
+name: Lista de precios
+
+on:
+  schedule:
+    - cron: '17 * * * *'   # cada hora, a y 17 (hora UTC)
+  workflow_dispatch:        # botón «Run workflow» para lanzarla a mano
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: lista
+  cancel-in-progress: false
+
+jobs:
+  lista:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment:
+      name: github-pages
+      url: ${{ steps.publicar.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Recuperar la última lista (rama datos)
+        run: |
+          mkdir -p pub
+          if git fetch -q --depth 1 origin datos; then git archive FETCH_HEAD | tar -x -C pub; echo "Lista anterior: $(ls pub | wc -l) ficheros"; else echo "Primera vez: lista vacía"; fi
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Descargar los precios y actualizar la lista
+        env:
+          ESPEJO_DIR: pub
+          FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}   # opcional: copia también en Firebase
+        run: node espejo.mjs
+
+      - name: Guardar la lista en la rama datos
+        run: |
+          cp LEEME-datos.md pub/LEEME.md
+          cd pub
+          rm -rf .git
+          git init -q -b datos
+          git config user.name "GasolCitys (automático)"
+          git config user.email "actions@users.noreply.github.com"
+          git add -A
+          git commit -qm "Lista $(TZ=Europe/Madrid date +'%d/%m/%Y %H:%M')"
+          git push -qf "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" datos
+          rm -rf .git
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: pub
+
+      - id: publicar
+        uses: actions/deploy-pages@v4
+
+      - name: Mantener activa la programación (GitHub la apaga tras 60 días sin cambios en el repositorio)
+        run: |
+          ultimo=$(git log -1 --format=%ct); ahora=$(date +%s)
+          if [ $((ahora - ultimo)) -gt $((45 * 86400)) ]; then
+            git config user.name "GasolCitys (automático)"
+            git config user.email "actions@users.noreply.github.com"
+            git commit -q --allow-empty -m "Mantener activa la lista de precios"
+            git push -q origin HEAD:main
+          fi
