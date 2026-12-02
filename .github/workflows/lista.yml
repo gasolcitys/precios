@@ -27,9 +27,6 @@ jobs:
   lista:
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    environment:
-      name: github-pages
-      url: ${{ steps.publicar.outputs.page_url }}
     steps:
       - uses: actions/checkout@v4
 
@@ -65,9 +62,6 @@ jobs:
         with:
           path: pub
 
-      - id: publicar
-        uses: actions/deploy-pages@v4
-
       - name: Mantener activa la programación (GitHub la apaga tras 60 días sin cambios en el repositorio)
         run: |
           ultimo=$(git log -1 --format=%ct); ahora=$(date +%s)
@@ -77,3 +71,15 @@ jobs:
             git commit -q --allow-empty -m "Mantener activa la lista de precios"
             git push -q origin HEAD:main
           fi
+
+  # Publicación en GitHub Pages en un paso aparte (así lo recomienda GitHub: el paquete ya está cerrado al publicarlo).
+  publicar:
+    needs: lista
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: github-pages
+      url: ${{ steps.publicar.outputs.page_url }}
+    steps:
+      - id: publicar
+        uses: actions/deploy-pages@v4
