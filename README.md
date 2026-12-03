@@ -9,6 +9,7 @@ oficial de precios no responde, para seguir mostrando los últimos datos oficial
 - Fuentes: servicio REST de precios de carburantes del Ministerio y, si no responde, el listado horario del
   Geoportal de gasolineras (geoportalgasolineras.es). Si las dos fallan, se mantiene la última copia buena.
 - Se actualiza sola con GitHub Actions (`.github/workflows/lista.yml`, programa `espejo.mjs`).
+  Cada ejecución deja lanzada la siguiente tras una pausa de 29 minutos (entorno «espera»); el horario de GitHub es solo respaldo.
 
 Origen de los datos: Ministerio para la Transición Ecológica y el Reto Demográfico. Datos reutilizables según la
 Ley 37/2007 sobre reutilización de la información del sector público, citando la fuente y la fecha de los datos.

@@ -5,12 +5,16 @@
 # GitHub Pages en https://gasolcitys.github.io/precios/ . La app solo los lee si el servicio del Ministerio no responde.
 # Al ser un repositorio público, GitHub Actions y Pages no tienen coste.
 # La última lista se guarda en la rama «datos» (un único commit que se sustituye cada vez: el repositorio no crece).
+#
+# Cómo se repite sola: cada ejecución deja lanzada la siguiente (trabajo «siguiente», al final). El horario de GitHub
+# (schedule) queda solo como respaldo, porque GitHub puede tardar horas en activarlo en un repositorio nuevo y a veces se salta
+# ejecuciones. NO borrar el entorno «espera» (Settings › Environments, temporizador de 29 minutos): es la pausa entre listas.
 name: Lista de precios
 
 on:
   schedule:
-    - cron: '7,37 * * * *'   # cada 30 minutos (a y 7 y a y 37): si GitHub se salta alguna, la siguiente la cubre
-  workflow_dispatch:        # botón «Run workflow» para lanzarla a mano
+    - cron: '7,37 * * * *'   # respaldo: si la cadena se cortara, el horario la vuelve a arrancar
+  workflow_dispatch:        # botón «Run workflow» para lanzarla a mano (y así se lanza también cada eslabón de la cadena)
   push:
     branches: [main]
 
@@ -18,8 +22,9 @@ permissions:
   contents: write
   pages: write
   id-token: write
+  actions: write   # para lanzar la siguiente ejecución
 
-concurrency:
+concurrency:              # una ejecución en marcha y, como mucho, otra esperando: nunca hay dos cadenas a la vez
   group: lista
   cancel-in-progress: false
 
@@ -84,3 +89,32 @@ jobs:
     steps:
       - id: publicar
         uses: actions/deploy-pages@v4
+
+  # Deja lanzada la siguiente lista. El entorno «espera» tiene un temporizador de 29 minutos que GitHub cumple sin ocupar
+  # ninguna máquina; al terminar la pausa, este paso vuelve a lanzar la tarea. Se ejecuta aunque la lista haya fallado
+  # (por ejemplo, si el Ministerio y el geoportal no responden), para que la cadena no se corte.
+  siguiente:
+    needs: [lista, publicar]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: espera
+    steps:
+      - name: Lanzar la siguiente lista
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Seguridad: si alguien quitara el temporizador de 29 minutos, no relanzar enseguida (evita un bucle sin pausa).
+          creada=$(gh api "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}" --jq .created_at)
+          minutos=$(( ($(date +%s) - $(date -d "$creada" +%s)) / 60 ))
+          echo "Esta ejecución empezó hace $minutos minutos"
+          if [ "$minutos" -lt 20 ]; then
+            echo "::warning::Falta la pausa del entorno «espera» (29 minutos): no se lanza la siguiente. Queda el horario de respaldo."
+            exit 0
+          fi
+          for intento in 1 2 3; do
+            if gh workflow run lista.yml --ref main -R "${{ github.repository }}"; then echo "Siguiente lista lanzada"; exit 0; fi
+            sleep 20
+          done
+          echo "::error::No se pudo lanzar la siguiente lista; la volverá a arrancar el horario de respaldo."
+          exit 1
