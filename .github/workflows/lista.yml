@@ -24,14 +24,13 @@ permissions:
   id-token: write
   actions: write   # para lanzar la siguiente ejecución
 
-concurrency:              # una ejecución en marcha y, como mucho, otra esperando: nunca hay dos cadenas a la vez
-  group: lista
-  cancel-in-progress: false
-
 jobs:
   lista:
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    concurrency:            # nunca dos listas descargándose a la vez (las dos guardan en la rama datos)
+      group: lista-datos
+      cancel-in-progress: false
     steps:
       - uses: actions/checkout@v4
 
@@ -83,6 +82,9 @@ jobs:
     needs: lista
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    concurrency:
+      group: pages
+      cancel-in-progress: false
     environment:
       name: github-pages
       url: ${{ steps.publicar.outputs.page_url }}
@@ -93,6 +95,8 @@ jobs:
   # Deja lanzada la siguiente lista. El entorno «espera» tiene un temporizador de 29 minutos que GitHub cumple sin ocupar
   # ninguna máquina; al terminar la pausa, este paso vuelve a lanzar la tarea. Se ejecuta aunque la lista haya fallado
   # (por ejemplo, si el Ministerio y el geoportal no responden), para que la cadena no se corte.
+  # La pausa no bloquea nada: una ejecución a mano («Run workflow») o por un cambio empieza al momento. Si así se juntan
+  # dos cadenas, al acabar la pausa solo sigue la más nueva, de modo que siempre queda una sola.
   siguiente:
     needs: [lista, publicar]
     if: ${{ !cancelled() }}
@@ -112,6 +116,9 @@ jobs:
             echo "::warning::Falta la pausa del entorno «espera» (29 minutos): no se lanza la siguiente. Queda el horario de respaldo."
             exit 0
           fi
+          # Si hay una ejecución más nueva sin terminar, esa seguirá la cadena: esta se retira.
+          nuevas=$(gh api "repos/${{ github.repository }}/actions/workflows/lista.yml/runs?per_page=30"             --jq '[.workflow_runs[] | select(.id > ${{ github.run_id }} and .status != "completed")] | length')
+          if [ "$nuevas" != "0" ]; then echo "Hay $nuevas ejecución(es) más nueva(s) en marcha: ella sigue la cadena"; exit 0; fi
           for intento in 1 2 3; do
             if gh workflow run lista.yml --ref main -R "${{ github.repository }}"; then echo "Siguiente lista lanzada"; exit 0; fi
             sleep 20
