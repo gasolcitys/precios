@@ -1,7 +1,7 @@
 # GasolCitys — lista de precios de respaldo (repositorio PÚBLICO gasolcitys/precios, fichero .github/workflows/lista.yml).
 # Copia de este fichero: motor/repo-precios/lista.yml en el repositorio de la app.
 #
-# Cada hora descarga los precios oficiales de todas las gasolineras de España (motor espejo.mjs) y los publica con
+# Cada 30 minutos descarga los precios oficiales de todas las gasolineras de España (motor espejo.mjs) y los publica con
 # GitHub Pages en https://gasolcitys.github.io/precios/ . La app solo los lee si el servicio del Ministerio no responde.
 # Al ser un repositorio público, GitHub Actions y Pages no tienen coste.
 # La última lista se guarda en la rama «datos» (un único commit que se sustituye cada vez: el repositorio no crece).
@@ -9,7 +9,7 @@ name: Lista de precios
 
 on:
   schedule:
-    - cron: '17 * * * *'   # cada hora, a y 17 (hora UTC)
+    - cron: '7,37 * * * *'   # cada 30 minutos (a y 7 y a y 37): si GitHub se salta alguna, la siguiente la cubre
   workflow_dispatch:        # botón «Run workflow» para lanzarla a mano
   push:
     branches: [main]
