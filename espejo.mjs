@@ -35,7 +35,9 @@ import { leerXls } from './xls.mjs';
 
 const env = process.env;
 const URLS = {
-  ministerio: env.MINISTERIO_URL || 'https://sedeaplicaciones.minetur.gob.es/ServiciosRESTCarburantes/PreciosCarburantes/',
+  // Desde el 02/12/2026 el servicio del Ministerio está en energia.serviciosmin.gob.es (minetur da 503); se prueba también la antigua.
+  ministerio: env.MINISTERIO_URL || 'https://energia.serviciosmin.gob.es/ServiciosRESTCarburantes/PreciosCarburantes/',
+  ministerioAntiguo: 'https://sedeaplicaciones.minetur.gob.es/ServiciosRESTCarburantes/PreciosCarburantes/',
   geoportal: env.GEOPORTAL_URL || 'https://geoportalgasolineras.es/geoportal/',
   relevo: env.RELEVO_URL || 'https://gasolcitys.netlify.app/.netlify/functions/geoportal',
   token: env.TOKEN_URL || 'https://oauth2.googleapis.com/token',
@@ -68,6 +70,11 @@ function request(url, { method = 'GET', headers = {}, body = null, laxo = false,
   });
 }
 async function getJSON(url, opts) {
+  // Si la dirección nueva del Ministerio falla, se prueba la antigua (y al revés no hace falta: la nueva es la buena)
+  if (url.startsWith(URLS.ministerio) && URLS.ministerioAntiguo) { try { return await getJSON1(url, opts); } catch (e) { const u = URLS.ministerioAntiguo + url.slice(URLS.ministerio.length); try { return JSON.parse((await request(u, opts)).toString('utf8')); } catch (e2) { throw e; } } }
+  return getJSON1(url, opts);
+}
+async function getJSON1(url, opts) {
   try { return JSON.parse((await request(url, opts)).toString('utf8')); }
   catch (e) {
     if (/certificate|CERT|self.signed|issuer/i.test(e.message) && env.MINISTERIO_TLS_LAXO === '1' && url.startsWith(URLS.ministerio)) return JSON.parse((await request(url, Object.assign({}, opts, { laxo: true }))).toString('utf8'));
@@ -238,38 +245,70 @@ function descodificar(h) {
   });
   return out;
 }
+// Días que debe tener la copia: los del histórico de la previsión (espejoh) y los últimos DIAS_ARCHIVO días del archivo
+// completo (todos los carburantes). Lo que queda fuera se borra solo en cada ejecución.
+const DIAS_ARCHIVO = +(env.DIAS_ARCHIVO || 400);
+function diasObjetivo() { const s = new Set(diasNecesarios()); for (let i = 1; i <= DIAS_ARCHIVO; i++) s.add(addDays(HOY, -i)); return Array.from(s).sort(); }
+const mesMinArchivo = () => addDays(HOY, -DIAS_ARCHIVO).slice(0, 7);
 async function historico(estado) {
-  const need = diasNecesarios(), tiene = new Set(estado.dias || []);
-  const falta = need.filter(k => !tiene.has(k)).reverse().slice(0, MAX_HIST);
+  const need = new Set(diasNecesarios()), obj = diasObjetivo(), tiene = new Set(estado.dias || []);
+  const falta = obj.filter(k => !tiene.has(k)).reverse().slice(0, MAX_HIST);
   if (!falta.length) { log('Histórico: completo (' + tiene.size + ' días)'); return; }
-  const nuevos = {}; // día → { provincia → fila }
+  const n4 = {}, nA = {}; // día → { provincia → fila } (4 carburantes en euros / todos en milésimas)
   for (const k of falta) {
     try {
-      const j = await getJSON(URLS.ministerio + `EstacionesTerrestresHist/${k.slice(8, 10)}-${k.slice(5, 7)}-${k.slice(0, 4)}`, { timeout: 180000 }), porProv = {};
-      (j.ListaEESSPrecio || []).forEach(e => { const p = {}; Object.keys(e).forEach(f => { if (/^precio /i.test(f)) { const v = num(e[f]); if (v > 0) p[campo(f)] = Math.round(v * 1000) / 1000; } }); const r = PF.map(f => p[f] || null); if (!r.some(Boolean)) return; const cc = String(e.IDProvincia || cp2(e['C.P.'])).padStart(2, '0'); (porProv[cc] || (porProv[cc] = {}))[+e.IDEESS] = r; });
-      if (Object.keys(porProv).length) { nuevos[k] = porProv; log('Histórico', k, Object.values(porProv).reduce((a, r) => a + Object.keys(r).length, 0), 'gasolineras'); }
+      const j = await getJSON(URLS.ministerio + `EstacionesTerrestresHist/${k.slice(8, 10)}-${k.slice(5, 7)}-${k.slice(0, 4)}`, { timeout: 180000 });
+      (j.ListaEESSPrecio || []).forEach(e => {
+        const p = {}; Object.keys(e).forEach(f => { if (/^precio /i.test(f)) { const v = mil(num(e[f])); if (v) p[campo(f)] = v; } });
+        const cc = String(e.IDProvincia || cp2(e['C.P.'])).padStart(2, '0'), id = +e.IDEESS;
+        const r4 = PF.map(f => p[f] ? p[f] / 1000 : null), rA = FA.map(f => p[f] || 0);
+        if (need.has(k) && r4.some(Boolean)) ((n4[k] || (n4[k] = {}))[cc] || (n4[k][cc] = {}))[id] = r4;
+        if (rA.some(Boolean)) ((nA[k] || (nA[k] = {}))[cc] || (nA[k][cc] = {}))[id] = rA;
+      });
+      if (nA[k]) log('Histórico', k, Object.values(nA[k]).reduce((a, r) => a + Object.keys(r).length, 0), 'gasolineras');
     } catch (e) { log('Histórico', k, 'no disponible:', e.message.slice(0, 90)); if (e.status >= 500) break; } // Ministerio caído: se reintentará
   }
-  const dias = Object.keys(nuevos); if (!dias.length) return;
-  const provs = Array.from(new Set(dias.flatMap(k => Object.keys(nuevos[k])))).sort();
-  await enParalelo(provs, 6, async cc => {
-    const h = descodificar(await leer('espejoh-' + cc)), keep = new Set(need);
-    dias.forEach(k => { if (nuevos[k][cc]) h[k] = nuevos[k][cc]; });
-    Object.keys(h).forEach(k => { if (!keep.has(k)) delete h[k]; });
+  const dias = Object.keys(nA); if (!dias.length) return;
+  // Histórico de la previsión (espejoh)
+  const d4 = Object.keys(n4), provs4 = Array.from(new Set(d4.flatMap(k => Object.keys(n4[k])))).sort();
+  await enParalelo(provs4, 6, async cc => {
+    const h = descodificar(await leer('espejoh-' + cc));
+    d4.forEach(k => { if (n4[k][cc]) h[k] = n4[k][cc]; });
+    Object.keys(h).forEach(k => { if (!need.has(k) && k !== HOY) delete h[k]; });
     let doc = Object.assign({ v: 1, cc, t: Date.now() }, codificar(h));
     // Si no cabe en un documento (máx. 1 MB), se quitan las muestras mensuales más antiguas: la app las pedirá al Ministerio.
     while (JSON.stringify(doc).length > LIMITE) { const old = Object.keys(h).sort()[0]; delete h[old]; doc = Object.assign({ v: 1, cc, t: Date.now() }, codificar(h)); }
     await escribir('espejoh-' + cc, doc);
   });
-  estado.dias = Array.from(new Set([...(estado.dias || []).filter(k => need.includes(k)), ...dias])).sort();
-  log('Histórico: añadidos', dias.length, 'días ·', estado.dias.length, 'de', need.length, 'en la copia');
+  // Archivo completo por provincia y mes (solo los meses que entran en el periodo del archivo)
+  const minM = mesMinArchivo(), grupos = {};
+  dias.forEach(k => { if (k.slice(0, 7) < minM) return; Object.keys(nA[k]).forEach(cc => { (grupos[cc + '|' + k.slice(0, 7)] || (grupos[cc + '|' + k.slice(0, 7)] = [])).push(k); }); });
+  await enParalelo(Object.keys(grupos).sort(), 6, async g => {
+    const [cc, m] = g.split('|'); await guardarArchivo(cc, m, grupos[g].map(k => [k, nA[k][cc]]), 'ministerio');
+  });
+  estado.dias = Array.from(new Set([...(estado.dias || []), ...dias])).filter(k => obj.includes(k) || k === HOY).sort();
+  log('Histórico: añadidos', dias.length, 'días ·', estado.dias.length, 'de', obj.length, 'en la copia');
+}
+// Añade días a archivo-CC-AAAA-MM (sustituye los que ya estuvieran). Solo en la carpeta de GitHub, no en Firebase.
+async function guardarArchivo(cc, m, filasPorDia, fuente) {
+  const nombre = 'archivo-' + cc + '-' + m, a = descodificarN(await leer(nombre), FA.length);
+  filasPorDia.forEach(([k, fila]) => { a[k] = fila; });
+  const doc = Object.assign({ v: 1, cc, f: FA, t: Date.now(), fuente }, codificarN(a, FA.length));
+  if (DIR) fs.writeFileSync(path.join(DIR, nombre + '.json'), JSON.stringify(doc)); else await escribir(nombre, doc);
+}
+// Limpieza diaria: borra los meses del archivo que ya no hacen falta (más antiguos que DIAS_ARCHIVO días)
+function limpiarArchivo() {
+  if (!DIR) return; const minM = mesMinArchivo(); let n = 0;
+  fs.readdirSync(DIR).forEach(f => { const m = /^archivo-\d{2}-(\d{4}-\d{2})\.json$/.exec(f); if (m && m[1] < minM) { fs.unlinkSync(path.join(DIR, f)); n++; } });
+  if (n) log('Limpieza: borrados', n, 'ficheros del archivo anteriores a', minM);
 }
 
 // ---------- 2b. histórico PROPIO (desde el 04/12/2026) ----------
 // Desde que el histórico del Ministerio dejó de responder, GasolCitys anota él mismo los precios de cada día con lo que
 // lee en cada ejecución (Ministerio o Geoportal). Se guarda el último precio visto de cada día:
 //   · espejoh-CC: el histórico que usa la app para la previsión (4 carburantes; 63 días + 4 muestras al mes).
-//   · archivo-CC-AAAA-MM: archivo PERMANENTE (no se borra nunca) con todos los carburantes, un fichero por provincia y mes.
+//   · archivo-CC-AAAA-MM: archivo con todos los carburantes de los últimos 400 días (DIAS_ARCHIVO), un fichero por provincia
+//     y mes; los meses más antiguos se borran solos. También se rellena con el histórico del Ministerio cuando responde.
 //     Formato: { v, cc, f: [carburantes], ids: [códigos], d: { día: cambios } }, celdas = gasolinera × carburantes en
 //     milésimas, cada día solo lo que cambia (como espejoh, pero con f.length carburantes en vez de 4).
 const FA = ['gasolina 95 e5', 'gasoleo a', 'gasolina 98 e5', 'gasoleo premium', 'gasolina 95 e10', 'gasolina 95 e5 premium', 'gasolina 98 e10', 'gasolina renovable', 'diesel renovable', 'gasoleo b', 'gases licuados del petroleo', 'gas natural comprimido', 'gas natural licuado', 'biogas natural comprimido', 'biogas natural licuado', 'hidrogeno', 'biodiesel', 'bioetanol', 'gasolina 95 e85', 'adblue'];
@@ -303,14 +342,11 @@ async function anotarHoy(hoy, estado) {
     while (JSON.stringify(doc).length > LIMITE) { const old = Object.keys(h).sort()[0]; delete h[old]; doc = Object.assign({ v: 1, cc, t: Date.now() }, codificar(h)); }
     await escribir('espejoh-' + cc, doc);
     // Archivo permanente del mes (todos los carburantes, en milésimas). Solo en la carpeta de GitHub, no en Firebase.
-    const nombre = 'archivo-' + cc + '-' + dia.slice(0, 7), a = descodificarN(await leer(nombre), FA.length), filaA = {};
-    filas.forEach(r => { const v = FA.map(f => r.p[f] || 0); if (v.some(Boolean)) filaA[r.id] = v; });
-    a[dia] = filaA;
-    const docA = Object.assign({ v: 1, cc, f: FA, t: Date.now(), fuente: hoy.fuente }, codificarN(a, FA.length));
-    if (DIR) fs.writeFileSync(path.join(DIR, nombre + '.json'), JSON.stringify(docA)); else await escribir(nombre, docA);
+    const filaA = {}; filas.forEach(r => { const v = FA.map(f => r.p[f] || 0); if (v.some(Boolean)) filaA[r.id] = v; });
+    await guardarArchivo(cc, dia.slice(0, 7), [[dia, filaA]], hoy.fuente);
     n += Object.keys(fila).length;
   });
-  estado.dias = Array.from(new Set([...(estado.dias || []).filter(k => need.has(k)), dia])).sort();
+  const obj = new Set(diasObjetivo()); estado.dias = Array.from(new Set([...(estado.dias || []).filter(k => obj.has(k)), dia])).sort();
   estado.archivo = Object.assign({ desde: dia }, estado.archivo || {}, { hasta: dia });
   log('Histórico propio: anotado el', dia, '·', n, 'gasolineras · archivo desde el', estado.archivo.desde);
 }
@@ -341,6 +377,7 @@ async function anotarHoy(hoy, estado) {
     try { await anotarHoy(hoy, estado); } catch (e) { aviso('Histórico propio con error: ' + e.message.slice(0, 160)); }
   }
   try { if (MAX_HIST > 0) await historico(estado); } catch (e) { log('Histórico con error:', e.message.slice(0, 160)); }
+  try { limpiarArchivo(); } catch (e) { log('Limpieza con error:', e.message.slice(0, 120)); }
   estado.revisado = new Date().toISOString();
   await escribir('espejo-estado', estado);
   log('Hecho.');
