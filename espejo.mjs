@@ -287,6 +287,7 @@ async function historico(estado) {
     const [cc, m] = g.split('|'); await guardarArchivo(cc, m, grupos[g].map(k => [k, nA[k][cc]]), 'ministerio');
   });
   estado.dias = Array.from(new Set([...(estado.dias || []), ...dias])).filter(k => obj.includes(k) || k === HOY).sort();
+  const enArchivo = estado.dias.filter(k => k.slice(0, 7) >= mesMinArchivo()); if (enArchivo.length) estado.archivo = Object.assign({}, estado.archivo || {}, { desde: enArchivo[0], hasta: enArchivo[enArchivo.length - 1] });
   log('Histórico: añadidos', dias.length, 'días ·', estado.dias.length, 'de', obj.length, 'en la copia');
 }
 // Añade días a archivo-CC-AAAA-MM (sustituye los que ya estuvieran). Solo en la carpeta de GitHub, no en Firebase.
