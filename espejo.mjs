@@ -35,6 +35,7 @@ const env = process.env;
 const URLS = {
   ministerio: env.MINISTERIO_URL || 'https://sedeaplicaciones.minetur.gob.es/ServiciosRESTCarburantes/PreciosCarburantes/',
   geoportal: env.GEOPORTAL_URL || 'https://geoportalgasolineras.es/geoportal/',
+  relevo: env.RELEVO_URL || 'https://gasolcitys.netlify.app/.netlify/functions/geoportal',
   token: env.TOKEN_URL || 'https://oauth2.googleapis.com/token',
   firestore: env.FIRESTORE_URL || 'https://firestore.googleapis.com/v1/'
 };
@@ -152,8 +153,20 @@ async function idsGeoportal(cc) {
   const j = await getJSON(URLS.geoportal + 'rest/busquedaEstaciones', { method: 'POST', headers: { 'Content-Type': 'application/json; charset=UTF-8' }, body: JSON.stringify({ tipoEstacion: 'EESS', idProvincia: cc }), timeout: 60000 });
   return (j.estaciones || []).map(x => x.estacion).filter(Boolean).map(e => ({ id: +e.id, lat: +e.coordenadaY_dec, lon: +e.coordenadaX_dec, dir: e.direccion || '' }));
 }
+// El Geoportal rechaza a menudo (503) a los servidores de GitHub: si la descarga directa falla, se pide el mismo
+// fichero al relevo de GasolCitys en Netlify (netlify/functions/geoportal.mjs), que lo devuelve comprimido.
+async function xlsGeoportal() {
+  try { return await request(URLS.geoportal + 'resources/files/preciosEESS_es.xls', { timeout: 180000 }); }
+  catch (e) {
+    log('Geoportal directo no disponible (' + String(e.message).slice(0, 60) + '): se prueba el relevo de Netlify');
+    const j = JSON.parse((await request(URLS.relevo, { timeout: 120000 })).toString('utf8'));
+    if (!j.b64) throw new Error('el relevo no trae el listado: ' + JSON.stringify(j).slice(0, 120));
+    const buf = zlib.gunzipSync(Buffer.from(j.b64, 'base64')); log('Relevo de Netlify: listado de ' + Math.round(buf.length / 1024) + ' KB');
+    return buf;
+  }
+}
 async function desdeGeoportal(estado) {
-  const t = Date.now(), rows = leerXls(await request(URLS.geoportal + 'resources/files/preciosEESS_es.xls', { timeout: 180000 }));
+  const t = Date.now(), rows = leerXls(await xlsGeoportal());
   const fechaRow = rows.find(r => r && /^fecha/i.test(String(r[0] || ''))), fecha = fechaRow ? String(fechaRow[1] || '').trim() : '';
   const hi = rows.findIndex(r => r && r[0] === 'Provincia'); if (hi < 0) throw new Error('listado del Geoportal sin cabecera');
   const H = rows[hi].map(x => String(x || '').trim()), col = n => H.findIndex(h => norm(h) === norm(n));
