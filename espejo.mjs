@@ -14,6 +14,8 @@
 //   2. Histórico para la previsión: espejoh-CC.json con 63 días seguidos y 4 muestras por mes (días 3, 10, 17 y 24)
 //      desde enero de 2025 (gasolina 95, diésel, gasolina 98 y diésel premium), lo mismo que la app descarga día a día.
 //      Se completa poco a poco (unos días por ejecución) con el histórico oficial del Ministerio.
+//   2b. Histórico PROPIO (desde el 04/12/2026, porque el histórico del Ministerio dejó de responder): cada ejecución anota
+//      los precios del día en espejoh-CC y en un archivo permanente por provincia y mes (archivo-CC-AAAA-MM.json).
 //   3. espejo-estado.json: fecha y fuente de la última copia y días que ya tiene el histórico.
 //
 // Variables de entorno:
@@ -156,14 +158,20 @@ async function idsGeoportal(cc) {
 // El Geoportal rechaza a menudo (503) a los servidores de GitHub: si la descarga directa falla, se pide el mismo
 // fichero al relevo de GasolCitys en Netlify (netlify/functions/geoportal.mjs), que lo devuelve comprimido.
 async function xlsGeoportal() {
-  try { return await request(URLS.geoportal + 'resources/files/preciosEESS_es.xls', { timeout: 180000 }); }
-  catch (e) {
-    log('Geoportal directo no disponible (' + String(e.message).slice(0, 60) + '): se prueba el relevo de Netlify');
-    const j = JSON.parse((await request(URLS.relevo, { timeout: 120000 })).toString('utf8'));
-    if (!j.b64) throw new Error('el relevo no trae el listado: ' + JSON.stringify(j).slice(0, 120));
-    const buf = zlib.gunzipSync(Buffer.from(j.b64, 'base64')); log('Relevo de Netlify: listado de ' + Math.round(buf.length / 1024) + ' KB');
-    return buf;
+  let ultimo = null;
+  // Tres intentos (el Geoportal falla a ratos): directo y, si no, por el relevo; con 20 s y 40 s de espera entre intentos.
+  for (let intento = 0; intento < 3; intento++) {
+    if (intento) await new Promise(r => setTimeout(r, 20000 * intento));
+    try { return await request(URLS.geoportal + 'resources/files/preciosEESS_es.xls', { timeout: 180000 }); }
+    catch (e) { ultimo = e; log('Geoportal directo no disponible (' + String(e.message).slice(0, 60) + '): se prueba el relevo de Netlify'); }
+    try {
+      const j = JSON.parse((await request(URLS.relevo, { timeout: 120000 })).toString('utf8'));
+      if (!j.b64) throw new Error('el relevo no trae el listado: ' + JSON.stringify(j).slice(0, 120));
+      const buf = zlib.gunzipSync(Buffer.from(j.b64, 'base64')); log('Relevo de Netlify: listado de ' + Math.round(buf.length / 1024) + ' KB');
+      return buf;
+    } catch (e) { ultimo = e; log('Relevo de Netlify sin listado (intento ' + (intento + 1) + '):', String(e.message).slice(0, 80)); }
   }
+  throw ultimo;
 }
 async function desdeGeoportal(estado) {
   const t = Date.now(), rows = leerXls(await xlsGeoportal());
@@ -257,6 +265,56 @@ async function historico(estado) {
   log('Histórico: añadidos', dias.length, 'días ·', estado.dias.length, 'de', need.length, 'en la copia');
 }
 
+// ---------- 2b. histórico PROPIO (desde el 04/12/2026) ----------
+// Desde que el histórico del Ministerio dejó de responder, GasolCitys anota él mismo los precios de cada día con lo que
+// lee en cada ejecución (Ministerio o Geoportal). Se guarda el último precio visto de cada día:
+//   · espejoh-CC: el histórico que usa la app para la previsión (4 carburantes; 63 días + 4 muestras al mes).
+//   · archivo-CC-AAAA-MM: archivo PERMANENTE (no se borra nunca) con todos los carburantes, un fichero por provincia y mes.
+//     Formato: { v, cc, f: [carburantes], ids: [códigos], d: { día: cambios } }, celdas = gasolinera × carburantes en
+//     milésimas, cada día solo lo que cambia (como espejoh, pero con f.length carburantes en vez de 4).
+const FA = ['gasolina 95 e5', 'gasoleo a', 'gasolina 98 e5', 'gasoleo premium', 'gasolina 95 e10', 'gasolina 95 e5 premium', 'gasolina 98 e10', 'gasolina renovable', 'diesel renovable', 'gasoleo b', 'gases licuados del petroleo', 'gas natural comprimido', 'gas natural licuado', 'biogas natural comprimido', 'biogas natural licuado', 'hidrogeno', 'biodiesel', 'bioetanol', 'gasolina 95 e85', 'adblue'];
+function codificarN(dias, K) {
+  const keys = Object.keys(dias).sort(), ids = Array.from(new Set(keys.flatMap(k => Object.keys(dias[k]).map(Number)))).sort((a, b) => a - b);
+  const prev = new Array(ids.length * K).fill(0), d = {};
+  keys.forEach(k => { const row = dias[k], out = []; let gap = 0;
+    ids.forEach((id, i) => { const v = row[id] || []; for (let j = 0; j < K; j++) { const x = v[j] || 0, c = i * K + j, dl = x - prev[c]; if (dl) { out.push((gap ? gap.toString(36) + ':' : '') + dl.toString(36)); gap = 0; prev[c] = x; } else gap++; } });
+    d[k] = out.join(','); });
+  return { ids, d };
+}
+function descodificarN(h, K) {
+  const out = {}; if (!h || !h.ids || !h.d) return out;
+  const cur = new Array(h.ids.length * K).fill(0);
+  Object.keys(h.d).sort().forEach(k => {
+    let pos = 0; if (h.d[k]) h.d[k].split(',').forEach(tok => { const c = tok.indexOf(':'); if (c >= 0) { pos += parseInt(tok.slice(0, c), 36); tok = tok.slice(c + 1); } cur[pos] += parseInt(tok, 36); pos++; });
+    const row = {}; h.ids.forEach((id, i) => { const v = cur.slice(i * K, i * K + K); if (v.some(Boolean)) row[id] = v; }); out[k] = row;
+  });
+  return out;
+}
+const diaDe = f => /^\d{2}\/\d{2}\/\d{4}/.test(f || '') ? f.slice(6, 10) + '-' + f.slice(3, 5) + '-' + f.slice(0, 2) : HOY;
+async function anotarHoy(hoy, estado) {
+  const dia = diaDe(hoy.fecha), need = new Set(diasNecesarios().concat([dia])); let n = 0;
+  await enParalelo(Object.keys(hoy.porProv).sort(), 6, async cc => {
+    const filas = hoy.porProv[cc];
+    // Histórico de la previsión (4 carburantes, en euros como el del Ministerio)
+    const h = descodificar(await leer('espejoh-' + cc)), fila = {};
+    filas.forEach(r => { const v = PF.map(f => r.p[f] ? r.p[f] / 1000 : null); if (v.some(Boolean)) fila[r.id] = v; });
+    h[dia] = fila; Object.keys(h).forEach(k => { if (!need.has(k)) delete h[k]; });
+    let doc = Object.assign({ v: 1, cc, t: Date.now() }, codificar(h));
+    while (JSON.stringify(doc).length > LIMITE) { const old = Object.keys(h).sort()[0]; delete h[old]; doc = Object.assign({ v: 1, cc, t: Date.now() }, codificar(h)); }
+    await escribir('espejoh-' + cc, doc);
+    // Archivo permanente del mes (todos los carburantes, en milésimas). Solo en la carpeta de GitHub, no en Firebase.
+    const nombre = 'archivo-' + cc + '-' + dia.slice(0, 7), a = descodificarN(await leer(nombre), FA.length), filaA = {};
+    filas.forEach(r => { const v = FA.map(f => r.p[f] || 0); if (v.some(Boolean)) filaA[r.id] = v; });
+    a[dia] = filaA;
+    const docA = Object.assign({ v: 1, cc, f: FA, t: Date.now(), fuente: hoy.fuente }, codificarN(a, FA.length));
+    if (DIR) fs.writeFileSync(path.join(DIR, nombre + '.json'), JSON.stringify(docA)); else await escribir(nombre, docA);
+    n += Object.keys(fila).length;
+  });
+  estado.dias = Array.from(new Set([...(estado.dias || []).filter(k => need.has(k)), dia])).sort();
+  estado.archivo = Object.assign({ desde: dia }, estado.archivo || {}, { hasta: dia });
+  log('Histórico propio: anotado el', dia, '·', n, 'gasolineras · archivo desde el', estado.archivo.desde);
+}
+
 // ---------- programa principal ----------
 (async () => {
   // Sin carpeta ni secreto no hay dónde publicar: se avisa en el registro, pero sin marcar error (no llegan correos cada hora).
@@ -280,6 +338,7 @@ async function historico(estado) {
     });
     Object.assign(estado, { v: 1, fecha: hoy.fecha, ts: epochMadrid(hoy.fecha), t: hoy.t, fuente: hoy.fuente, prov: nuevoN });
     log('Publicadas', n, 'provincias ·', total, 'gasolineras ·', Math.round(kb), 'KB · fuente:', hoy.fuente);
+    try { await anotarHoy(hoy, estado); } catch (e) { aviso('Histórico propio con error: ' + e.message.slice(0, 160)); }
   }
   try { if (MAX_HIST > 0) await historico(estado); } catch (e) { log('Histórico con error:', e.message.slice(0, 160)); }
   estado.revisado = new Date().toISOString();
