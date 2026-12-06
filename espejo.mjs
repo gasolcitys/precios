@@ -293,14 +293,32 @@ async function historico(estado) {
 // Añade días a archivo-CC-AAAA-MM (sustituye los que ya estuvieran). Solo en la carpeta de GitHub, no en Firebase.
 async function guardarArchivo(cc, m, filasPorDia, fuente) {
   const nombre = 'archivo-' + cc + '-' + m, a = descodificarN(await leer(nombre), FA.length);
+  const antes = {}; filasPorDia.forEach(([k]) => { const ks = Object.keys(a).filter(x => x <= k).sort(); antes[k] = ks.length ? a[ks[ks.length - 1]] : null; });
   filasPorDia.forEach(([k, fila]) => { a[k] = fila; });
   const doc = Object.assign({ v: 1, cc, f: FA, t: Date.now(), fuente }, codificarN(a, FA.length));
   if (DIR) fs.writeFileSync(path.join(DIR, nombre + '.json'), JSON.stringify(doc)); else await escribir(nombre, doc);
+  return antes;
+}
+// ---------- 2c. cambios a lo largo del día (desde el 07/12/2026) ----------
+// En cada ejecución (cada ~30 min) se apunta qué gasolineras han cambiado de precio desde la ejecución anterior y a qué hora,
+// en intradia-CC-AAAA-MM.json: { v, cc, d: { 'AAAA-MM-DD HHMM': 'id.carburante.precio,…' } } (id y precio en milésimas, en
+// base 36; carburantes 0–3 = gasolina 95, diésel, gasolina 98 y diésel premium). Sirve para saber a qué hora suele cambiar
+// cada gasolinera y para afinar la previsión del mejor día. Solo en la carpeta de GitHub.
+async function anotarCambios(cc, dia, hhmm, antes, ahora) {
+  if (!DIR || !antes) return 0;
+  const toks = [];
+  Object.keys(ahora).forEach(id => { const a = antes[id], b = ahora[id]; if (!a) return; for (let j = 0; j < 4; j++) if (b[j] && a[j] && b[j] !== a[j]) toks.push((+id).toString(36) + '.' + j + '.' + b[j].toString(36)); });
+  if (!toks.length) return 0;
+  const nombre = 'intradia-' + cc + '-' + dia.slice(0, 7); let doc = null;
+  try { doc = JSON.parse(fs.readFileSync(path.join(DIR, nombre + '.json'), 'utf8')); } catch (e) { doc = { v: 1, cc, d: {} }; }
+  const k = dia + ' ' + hhmm; doc.d[k] = doc.d[k] ? doc.d[k] + ',' + toks.join(',') : toks.join(','); doc.t = Date.now();
+  fs.writeFileSync(path.join(DIR, nombre + '.json'), JSON.stringify(doc));
+  return toks.length;
 }
 // Limpieza diaria: borra los meses del archivo que ya no hacen falta (más antiguos que DIAS_ARCHIVO días)
 function limpiarArchivo() {
   if (!DIR) return; const minM = mesMinArchivo(); let n = 0;
-  fs.readdirSync(DIR).forEach(f => { const m = /^archivo-\d{2}-(\d{4}-\d{2})\.json$/.exec(f); if (m && m[1] < minM) { fs.unlinkSync(path.join(DIR, f)); n++; } });
+  fs.readdirSync(DIR).forEach(f => { const m = /^(?:archivo|intradia)-\d{2}-(\d{4}-\d{2})\.json$/.exec(f); if (m && m[1] < minM) { fs.unlinkSync(path.join(DIR, f)); n++; } });
   if (n) log('Limpieza: borrados', n, 'ficheros del archivo anteriores a', minM);
 }
 
@@ -332,7 +350,7 @@ function descodificarN(h, K) {
 }
 const diaDe = f => /^\d{2}\/\d{2}\/\d{4}/.test(f || '') ? f.slice(6, 10) + '-' + f.slice(3, 5) + '-' + f.slice(0, 2) : HOY;
 async function anotarHoy(hoy, estado) {
-  const dia = diaDe(hoy.fecha), need = new Set(diasNecesarios().concat([dia])); let n = 0;
+  const dia = diaDe(hoy.fecha), need = new Set(diasNecesarios().concat([dia])), hhmm = /\d{2}:\d{2}/.test(hoy.fecha || '') ? hoy.fecha.slice(11, 13) + hoy.fecha.slice(14, 16) : new Date().toISOString().slice(11, 16).replace(':', ''); let n = 0, nc = 0;
   await enParalelo(Object.keys(hoy.porProv).sort(), 6, async cc => {
     const filas = hoy.porProv[cc];
     // Histórico de la previsión (4 carburantes, en euros como el del Ministerio)
@@ -344,12 +362,13 @@ async function anotarHoy(hoy, estado) {
     await escribir('espejoh-' + cc, doc);
     // Archivo permanente del mes (todos los carburantes, en milésimas). Solo en la carpeta de GitHub, no en Firebase.
     const filaA = {}; filas.forEach(r => { const v = FA.map(f => r.p[f] || 0); if (v.some(Boolean)) filaA[r.id] = v; });
-    await guardarArchivo(cc, dia.slice(0, 7), [[dia, filaA]], hoy.fuente);
+    const antes = await guardarArchivo(cc, dia.slice(0, 7), [[dia, filaA]], hoy.fuente);
+    try { nc += await anotarCambios(cc, dia, hhmm, antes && antes[dia], filaA); } catch (e) { log('  ' + cc + ': cambios del día con error:', e.message.slice(0, 80)); }
     n += Object.keys(fila).length;
   });
   const obj = new Set(diasObjetivo()); estado.dias = Array.from(new Set([...(estado.dias || []).filter(k => obj.has(k)), dia])).sort();
   estado.archivo = Object.assign({ desde: dia }, estado.archivo || {}, { hasta: dia });
-  log('Histórico propio: anotado el', dia, '·', n, 'gasolineras · archivo desde el', estado.archivo.desde);
+  log('Histórico propio: anotado el', dia, '·', n, 'gasolineras · archivo desde el', estado.archivo.desde, '·', nc, 'cambios de precio desde la ejecución anterior');
 }
 
 // ---------- programa principal ----------
