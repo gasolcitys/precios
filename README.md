@@ -15,3 +15,24 @@ Origen de los datos: Ministerio para la Transición Ecológica y el Reto Demogr�
 Ley 37/2007 sobre reutilización de la información del sector público, citando la fuente y la fecha de los datos.
 
 © 2026 Beatriz Gil Moreno y Carlos Nieto Navas (programas). Los datos son del Ministerio.
+
+
+## Otros países (desde la versión 2.3 de la app)
+
+`paises.mjs` descarga los precios publicados por fuentes oficiales o abiertas de otros países y los guarda por casillas de 1° × 1°:
+`pais-XX.json` (índice, medias y casillas) y `pais-XX-LAT_LON.json` (gasolineras de cada casilla). Estado: `pais-estado.json`.
+
+| País | Fuente |
+|---|---|
+| Francia | Ministère de l’Économie, prix-carburants.gouv.fr (Licence Ouverte 2.0) |
+| Portugal | DGEG — Direção-Geral de Energia e Geologia |
+| Italia | MIMIT — Osservaprezzi carburanti (IODL 2.0) |
+| Austria | E-Control, Spritpreisrechner (solo publica las más baratas de cada zona) |
+| Reino Unido | Esquema abierto de precios de las cadenas (CMA) |
+| Eslovenia | goriva.si |
+| Croacia | Ministarstvo gospodarstva, mzoe-gor.hr |
+| Islandia | gasvaktin.is |
+| México | Comisión Reguladora de Energía (CRE) |
+| Australia Occidental | FuelWatch, Government of Western Australia |
+| Moldavia | ANRE, e-Carburanți |
+| Alemania | Tankerkönig / MTS-K (CC BY 4.0), solo si hay clave `TANKERKOENIG_KEY` |

@@ -50,6 +50,14 @@ jobs:
           FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}   # opcional: copia también en Firebase
         run: node espejo.mjs
 
+      - name: Precios de otros países (paises.mjs)
+        continue-on-error: true   # si un país falla, España sigue igual
+        timeout-minutes: 12
+        env:
+          ESPEJO_DIR: pub
+          TANKERKOENIG_KEY: ${{ secrets.TANKERKOENIG_KEY }}   # opcional: Alemania
+        run: node paises.mjs
+
       - name: Guardar la lista en la rama datos
         run: |
           cp LEEME-datos.md pub/LEEME.md
