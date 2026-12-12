@@ -27,7 +27,7 @@ permissions:
 jobs:
   lista:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 45     # España + otros países (12 min como mucho) + servicios y regiones (12 min como mucho)
     concurrency:            # nunca dos listas descargándose a la vez (las dos guardan en la rama datos)
       group: lista-datos
       cancel-in-progress: false
@@ -57,6 +57,16 @@ jobs:
           ESPEJO_DIR: pub
           TANKERKOENIG_KEY: ${{ secrets.TANKERKOENIG_KEY }}   # opcional: Alemania
         run: node paises.mjs
+
+      - name: Servicios y regiones de otros países (extras-paises.mjs)
+        # Cambian poco: en cada lista se actualiza como mucho UN país (el que lleva más de 30 días sin revisar, o 2 si
+        # OpenStreetMap no respondió). Regiones: geoBoundaries (licencias abiertas); servicios: fuente oficial y OpenStreetMap.
+        continue-on-error: true
+        timeout-minutes: 12
+        env:
+          ESPEJO_DIR: pub
+          OSM_MAX_MIN: '7'
+        run: node extras-paises.mjs
 
       - name: Guardar la lista en la rama datos
         run: |

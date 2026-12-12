@@ -35,4 +35,13 @@ Ley 37/2007 sobre reutilización de la información del sector público, citando
 | México | Comisión Reguladora de Energía (CRE) |
 | Australia Occidental | FuelWatch, Government of Western Australia |
 | Moldavia | ANRE, e-Carburanți |
+| Quebec (Canadá) | Régie de l’énergie du Québec, regieessencequebec.ca |
 | Alemania | Tankerkönig / MTS-K (CC BY 4.0), solo si hay clave `TANKERKOENIG_KEY` |
+
+Rumanía no está: no publica datos abiertos de precios por gasolinera.
+
+Además:
+- `pais-XX-h-LAT_LON.json`: historial diario de cada casilla (120 días), para la evolución y la previsión de cada país.
+- `extra-XX.json` (`extras-paises.mjs`): región de cada gasolinera (límites de geoBoundaries, licencias abiertas; en Quebec,
+  la región de la propia fuente) y sus servicios (fuente oficial del país cuando los publica —Francia, Portugal, Croacia,
+  Australia Occidental— y © colaboradores de OpenStreetMap, ODbL). Se revisa cada país una vez al mes.

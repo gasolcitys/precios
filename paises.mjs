@@ -3,6 +3,8 @@
 //   pais-XX.json            índice: moneda, fuentes, carburantes, medias del país y cuántas gasolineras hay en cada casilla
 //   pais-XX-LAT_LON.json    gasolineras de una casilla de 1° × 1° (la app descarga solo las casillas de alrededor)
 //   pais-estado.json        cuándo se actualizó cada país y si falló
+//   pais-XX-h-LAT_LON.json  historial diario de la casilla (120 días; mismo formato que espejoh-CC de España: la app
+//                           lo lee con D.histEspejo) para poder calcular la previsión de cada país
 // Cada fila: [id, nombre, marca, lat, lon, dirección, localidad, fecha, { carburante: precio por litro en la moneda del país }]
 // Carburantes con las claves de la app: g95, g95e10, g98, diesel, dp (diésel premium), glp, gnc, etanol (E85).
 // Uso: node paises.mjs [FR,PT,...]   (sin argumento, todos los que toque según su intervalo)
@@ -126,8 +128,22 @@ const PAISES = {
     const ll = (x, y) => [(2 * Math.atan(Math.exp(y / 6378137)) - Math.PI / 2) * 180 / Math.PI, x / 6378137 * 180 / Math.PI];
     return (L || []).map((s, i) => { const [lat, lon] = ll(s.x, s.y), p = {}; if (num(s.gasoline)) p.g95 = num(s.gasoline); if (num(s.diesel)) p.diesel = num(s.diesel); if (num(s.gpl)) p.glp = num(s.gpl); return [String(s.idno || '') + '_' + i, limpia(s.station_name) + ' · ' + tc(s.lev1 || s.lev2 || ''), limpia(s.station_name), lat, lon, [s.fullstreet, s.addrnum].filter(Boolean).join(' '), tc(s.lev1 || ''), hoyISO(), p]; });
   } },
+  CA: { nombre: 'Quebec (Canadá)', moneda: 'CAD', cada: 60, fuente: 'Régie de l’énergie du Québec (regieessencequebec.ca)', async datos() {
+    // GeoJSON comprimido con todas las gasolineras de Quebec; precios en céntimos de dólar canadiense («166.4¢»)
+    const r = await fetch('https://regieessencequebec.ca/stations.geojson.gz', { headers: UA, signal: AbortSignal.timeout(120000) });
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const b = Buffer.from(await r.arrayBuffer()); let t; try { t = (await import('node:zlib')).gunzipSync(b).toString(); } catch (e) { t = b.toString(); }
+    const M = { 'Régulier': 'g95', 'Super': 'g98', 'Diesel': 'diesel' };
+    return (JSON.parse(t).features || []).map(f => { const p = f.properties || {}, [lon, lat] = (f.geometry || {}).coordinates || [], pr = {};
+      (p.Prices || []).forEach(x => { const k = M[x.GasType], v = num(String(x.Price || '').replace(/[^0-9.,]/g, '')); if (k && x.IsAvailable !== false && v > 50) pr[k] = +(v / 100).toFixed(3); });
+      if (!lat || !Object.keys(pr).length) return null;
+      // El nombre suele ser la razón social («2642-4101 Québec Inc.»): se muestra la marca y la ciudad
+      const dir = limpia(p.Address || ''), ciudad = dir.includes(',') ? dir.slice(dir.lastIndexOf(',') + 1).trim() : '', n = limpia(p.Name), raro = /^\d{3,}|\binc\.?$|\bltée$|\bltd\.?$/i.test(n);
+      return ['qc' + Math.round(lat * 1e4) + '_' + Math.round(lon * 1e4), (raro && p.brand ? limpia(p.brand) : n) + (ciudad ? ' · ' + ciudad : ''), limpia(p.brand || ''), lat, lon, dir, ciudad, hoyISO(), pr];
+    }).filter(Boolean);
+  } },
   // Pendientes: DE (Tankerkönig, necesita una clave gratuita: TANKERKOENIG_KEY), AU-NSW y Tasmania (clave de api.nsw.gov.au),
-  // RO (monitorulpreturilor.info no responde a peticiones de fuera de Rumanía) y CA-Quebec (sin datos abiertos localizados)
+  // Rumanía no se añade: no publica datos abiertos de precios por gasolinera (solo su web monitorulpreturilor.info)
   DE: { nombre: 'Alemania', moneda: 'EUR', cada: 60, fuente: 'Tankerkönig (MTS-K del Bundeskartellamt), CC BY 4.0', clave: 'TANKERKOENIG_KEY', async datos() {
     const K = process.env.TANKERKOENIG_KEY; if (!K) throw new Error('falta TANKERKOENIG_KEY');
     // Rejilla de puntos cada ~45 km con radio 25 km (el máximo de la API) por toda Alemania
@@ -150,13 +166,55 @@ function guardar(cc, P, filas) {
   const T = {}, sum = {}, n = {};
   ok.forEach(r => { r[3] = Math.round(r[3] * 1e5) / 1e5; r[4] = Math.round(r[4] * 1e5) / 1e5; const k = Math.floor(r[3]) + '_' + Math.floor(r[4]); (T[k] || (T[k] = [])).push(r); Object.keys(r[8]).forEach(f => { sum[f] = (sum[f] || 0) + r[8][f]; n[f] = (n[f] || 0) + 1; }); });
   // Se borran las casillas viejas que ya no tienen gasolineras
-  fs.readdirSync(DIR).filter(f => f.startsWith('pais-' + cc + '-')).forEach(f => fs.unlinkSync(path.join(DIR, f)));
+  fs.readdirSync(DIR).filter(f => f.startsWith('pais-' + cc + '-') && !f.startsWith('pais-' + cc + '-h-')).forEach(f => fs.unlinkSync(path.join(DIR, f)));
   const at = Date.now();
   Object.keys(T).forEach(k => fs.writeFileSync(path.join(DIR, `pais-${cc}-${k}.json`), JSON.stringify({ v: 1, at, s: T[k] })));
   const medias = {}; Object.keys(sum).forEach(f => { if (n[f] >= 3) medias[f] = Math.round(sum[f] / n[f] * 1000) / 1000; });
   const cas = {}; Object.keys(T).forEach(k => { cas[k] = T[k].length; });
   fs.writeFileSync(path.join(DIR, `pais-${cc}.json`), JSON.stringify({ v: 1, pais: cc, nombre: P.nombre, moneda: P.moneda, fuente: P.fuente, at, n: ok.length, medias, casillas: cas }));
+  try { guardarHist(cc, T); } catch (e) { console.log('  (historial de ' + cc + ' no guardado: ' + e.message.slice(0, 120) + ')'); }
   return ok.length;
+}
+
+// ---------- Historial diario por casilla ----------
+// { v, f, ids, d: { día: 'cambios' } }: celdas = gasolinera × 4 carburantes (g95, diesel, g98, dp) en milésimas; cada día
+// solo lo que cambia respecto al anterior («salto:diferencia» en base 36), igual que espejoh-CC de España. Si una
+// casilla se queda sin gasolineras, su historial se conserva (los días viejos se van borrando solos).
+const HF = ['g95', 'diesel', 'g98', 'dp'], HDIAS = 120;
+const milH = v => v > 0 ? Math.round(v * 1000) : 0;
+function descodificarH(h) {
+  const out = {}; if (!h || !h.ids || !h.d) return out;
+  const cur = new Array(h.ids.length * 4).fill(0);
+  Object.keys(h.d).sort().forEach(k => {
+    let pos = 0; if (h.d[k]) h.d[k].split(',').forEach(tok => { const c = tok.indexOf(':'); if (c >= 0) { pos += parseInt(tok.slice(0, c), 36); tok = tok.slice(c + 1); } cur[pos] += parseInt(tok, 36); pos++; });
+    const row = {}; h.ids.forEach((id, i) => { const v = cur.slice(i * 4, i * 4 + 4); if (v.some(Boolean)) row[id] = v; });
+    out[k] = row;
+  });
+  return out;
+}
+function codificarH(dias) {
+  const keys = Object.keys(dias).sort(), ids = [], vis = new Set();
+  keys.forEach(k => Object.keys(dias[k]).forEach(id => { if (!vis.has(id)) { vis.add(id); ids.push(id); } }));
+  const prev = new Array(ids.length * 4).fill(0), d = {};
+  keys.forEach(k => {
+    const row = dias[k], out = []; let gap = 0;
+    ids.forEach((id, i) => { const v = row[id] || []; for (let j = 0; j < 4; j++) { const x = v[j] || 0, c = i * 4 + j, dl = x - prev[c]; if (dl) { out.push((gap ? gap.toString(36) + ':' : '') + dl.toString(36)); gap = 0; prev[c] = x; } else gap++; } });
+    d[k] = out.join(',');
+  });
+  return { ids, d };
+}
+function guardarHist(cc, T) {
+  const hoy = new Date().toISOString().slice(0, 10), lim = new Date(Date.now() - HDIAS * 864e5).toISOString().slice(0, 10);
+  Object.keys(T).forEach(k => {
+    const fh = path.join(DIR, `pais-${cc}-h-${k}.json`);
+    let viejo = null; try { viejo = JSON.parse(fs.readFileSync(fh, 'utf8')); } catch (e) { /* primera vez */ }
+    const dias = descodificarH(viejo), fila = {};
+    T[k].forEach(r => { const v = HF.map(c => milH(r[8][c])); if (v.some(Boolean)) fila[String(r[0])] = v; });
+    dias[hoy] = fila; // la última lectura del día se queda como la del día
+    Object.keys(dias).forEach(x => { if (x < lim) delete dias[x]; });
+    const h = codificarH(dias);
+    fs.writeFileSync(fh, JSON.stringify({ v: 1, pais: cc, f: HF, at: Date.now(), ids: h.ids, d: h.d }));
+  });
 }
 
 const estadoF = path.join(DIR, 'pais-estado.json');
