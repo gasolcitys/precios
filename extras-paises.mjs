@@ -126,6 +126,6 @@ async function uno(cc) {
 
 const pedido = process.argv[2];
 const paises = Object.keys(ISO2).filter(cc => fs.existsSync(path.join(DIR, 'pais-' + cc + '.json')) || pedido === cc);
-let toca = pedido ? [pedido] : paises.map(cc => { const f = path.join(DIR, 'extra-' + cc + '.json'); let d = '0000', o = false; try { const j = JSON.parse(fs.readFileSync(f, 'utf8')); d = j.fecha || d; o = j.osm !== false; } catch (e) {} return [cc, d, o]; }).filter(([, d, o]) => d < new Date(Date.now() - (o ? 30 : 2) * 864e5).toISOString().slice(0, 10)) // si OpenStreetMap no respondió, se repite a los 2 días.sort((a, b) => a[1] < b[1] ? -1 : 1).slice(0, 1).map(x => x[0]);
+let toca = pedido ? [pedido] : paises.map(cc => { const f = path.join(DIR, 'extra-' + cc + '.json'); let d = '0000', o = false; try { const j = JSON.parse(fs.readFileSync(f, 'utf8')); d = j.fecha || d; o = j.osm !== false; } catch (e) {} return [cc, d, o]; }).filter(([, d, o]) => d < new Date(Date.now() - (o ? 30 : 2) * 864e5).toISOString().slice(0, 10)) /* si OpenStreetMap no respondió, se repite a los 2 días */.sort((a, b) => a[1] < b[1] ? -1 : 1).slice(0, 1).map(x => x[0]);
 if (!toca.length) { console.log('Servicios y regiones al día.'); process.exit(0); }
 for (const cc of toca) { try { await uno(cc); } catch (e) { console.log('  ' + cc + ': ' + e.message.slice(0, 160)); process.exitCode = 1; } }
