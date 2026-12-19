@@ -39,6 +39,8 @@ const URLS = {
   ministerio: env.MINISTERIO_URL || 'https://energia.serviciosmin.gob.es/ServiciosRESTCarburantes/PreciosCarburantes/',
   ministerioAntiguo: 'https://sedeaplicaciones.minetur.gob.es/ServiciosRESTCarburantes/PreciosCarburantes/',
   geoportal: env.GEOPORTAL_URL || 'https://geoportalgasolineras.es/geoportal/',
+  // 19/12/2026: el mismo Geoportal oficial, en el servidor del Ministerio. Sigue dando precios cuando geoportalgasolineras.es da 503.
+  geoportal2: env.GEOPORTAL2_URL || 'https://geoportal.minetur.gob.es/geoportal/',
   relevo: env.RELEVO_URL || 'https://gasolcitys.netlify.app/.netlify/functions/geoportal',
   token: env.TOKEN_URL || 'https://oauth2.googleapis.com/token',
   firestore: env.FIRESTORE_URL || 'https://firestore.googleapis.com/v1/'
@@ -166,15 +168,17 @@ async function idsGeoportal(cc) {
 // fichero al relevo de GasolCitys en Netlify (netlify/functions/geoportal.mjs), que lo devuelve comprimido.
 async function xlsGeoportal() {
   let ultimo = null;
-  // Tres intentos (el Geoportal falla a ratos): directo y, si no, por el relevo; con 20 s y 40 s de espera entre intentos.
-  for (let intento = 0; intento < 3; intento++) {
+  // Dos intentos: directo (dos servidores) y, si no, por el relevo, con 20 s de espera. Si no va, queda el buscador (1c).
+  for (let intento = 0; intento < 2; intento++) {
     if (intento) await new Promise(r => setTimeout(r, 20000 * intento));
-    try { return await request(URLS.geoportal + 'resources/files/preciosEESS_es.xls', { timeout: 180000 }); }
-    catch (e) { ultimo = e; log('Geoportal directo no disponible (' + String(e.message).slice(0, 60) + '): se prueba el relevo de Netlify'); }
+    for (const base of [URLS.geoportal, URLS.geoportal2]) {
+      try { const b = await request(base + 'resources/files/preciosEESS_es.xls', { timeout: 180000 }); if (b.length > 500000) return b; throw new Error('listado vacío (' + b.length + ' bytes)'); }
+      catch (e) { ultimo = e; log('Listado de', new URL(base).host, 'no disponible:', String(e.message).slice(0, 60)); }
+    }
     try {
       const j = JSON.parse((await request(URLS.relevo, { timeout: 120000 })).toString('utf8'));
       if (!j.b64) throw new Error('el relevo no trae el listado: ' + JSON.stringify(j).slice(0, 120));
-      const buf = zlib.gunzipSync(Buffer.from(j.b64, 'base64')); log('Relevo de Netlify: listado de ' + Math.round(buf.length / 1024) + ' KB');
+      const buf = zlib.gunzipSync(Buffer.from(j.b64, 'base64')); if (buf.length < 500000) throw new Error('el relevo trae un listado vacío'); log('Relevo de Netlify: listado de ' + Math.round(buf.length / 1024) + ' KB');
       return buf;
     } catch (e) { ultimo = e; log('Relevo de Netlify sin listado (intento ' + (intento + 1) + '):', String(e.message).slice(0, 80)); }
   }
@@ -210,6 +214,46 @@ async function desdeGeoportal(estado) {
   });
   if (sinId) log('Gasolineras del listado sin código reconocido (no se publican):', sinId);
   return { fecha, fuente: 'geoportal', t, porProv };
+}
+
+// ---------- 1c. buscador del Geoportal en el servidor del Ministerio (desde el 19/12/2026) ----------
+// Es el buscador del mapa oficial: se pregunta provincia a provincia y carburante a carburante. Trae el código de cada
+// gasolinera y el precio de ese momento. Son unas 600 consultas pequeñas, así que solo se usa si lo demás falla y la
+// copia guardada tiene más de EDAD_BUSCADOR minutos. Se prueban los dos servidores del Geoportal.
+const EDAD_BUSCADOR = +(env.EDAD_BUSCADOR || 50) * 60e3;
+const PROD_BUSCADOR = { 1: 'gasolina 95 e5', 4: 'gasoleo a', 3: 'gasolina 98 e5', 5: 'gasoleo premium', 20: 'gasolina 95 e5 premium', 23: 'gasolina 95 e10', 21: 'gasolina 98 e10', 6: 'gasoleo b', 17: 'gases licuados del petroleo', 18: 'gas natural comprimido', 19: 'gas natural licuado', 26: 'adblue', 27: 'diesel renovable', 28: 'gasolina renovable' };
+const PROVS = Array.from({ length: 52 }, (_, i) => String(i + 1).padStart(2, '0'));
+const fechaMadrid = t => { const p = partesMadrid(t); return `${p.day}/${p.month}/${p.year} ${String(+p.hour % 24).padStart(2, '0')}:${p.minute}`; };
+async function desdeBuscador(base) {
+  const t = Date.now(), fecha = fechaMadrid(t);
+  const pedir = async (cc, prod) => {
+    let err = null;
+    for (let i = 0; i < 3; i++) {
+      if (i) await new Promise(r => setTimeout(r, 1500 * i));
+      try {
+        const j = JSON.parse((await request(base + 'rest/busquedaEstaciones', { method: 'POST', headers: { 'Content-Type': 'application/json; charset=UTF-8' }, body: JSON.stringify({ tipoEstacion: 'EESS', idProvincia: cc, idProducto: +prod }), timeout: 30000 })).toString('utf8'));
+        if (!Array.isArray(j.estaciones)) throw new Error('respuesta no válida');
+        return j.estaciones;
+      } catch (e) { err = e; }
+    }
+    throw err;
+  };
+  if (!(await pedir('28', 1)).length) throw new Error('el buscador no da precios'); // sonda: Madrid, gasolina 95
+  const porId = {}, tareas = Object.keys(PROD_BUSCADOR).flatMap(p => PROVS.map(cc => [cc, p])); let fallos = 0;
+  await enParalelo(tareas, 4, async ([cc, prod]) => {
+    if (fallos > 25) return; // el servidor ha dejado de responder: no se insiste
+    let l; try { l = await pedir(cc, prod); } catch (e) { fallos++; return; }
+    l.forEach(({ estacion: e, precio }) => {
+      const v = mil(num(precio)); if (!e || !(+e.id > 0) || !v) return;
+      const lat = +e.coordenadaY_dec, lon = +e.coordenadaX_dec, ok = okCoord(lat, lon);
+      const x = porId[e.id] || (porId[e.id] = { cc, id: +e.id, rot: (e.rotulo || '').trim(), dir: (e.direccion || '').trim(), cp: (e.codPostal || '').trim(), mun: (e.municipio || e.localidad || '').trim(), lat: ok ? r6(lat) : 0, lon: ok ? r6(lon) : 0, hor: (e.horario || '').trim(), venta: (e.tipoVenta || '').trim(), p: {} });
+      x.p[PROD_BUSCADOR[prod]] = v;
+    });
+  });
+  if (fallos > 5) throw new Error('el buscador ha fallado ' + fallos + ' veces: lista incompleta');
+  const porProv = {}; Object.values(porId).forEach(({ cc, ...x }) => (porProv[cc] || (porProv[cc] = [])).push(x));
+  log('Buscador del Geoportal:', Object.keys(porId).length, 'gasolineras en', Math.round((Date.now() - t) / 1000), 's', fallos ? '· consultas fallidas: ' + fallos : '');
+  return { fecha, fuente: 'geoportal-buscador', t, porProv };
 }
 
 // ---------- 2. histórico ----------
@@ -378,13 +422,29 @@ async function anotarHoy(hoy, estado) {
   if (!DIR && !SA) { aviso('Sin ESPEJO_DIR ni secreto FIREBASE_SERVICE_ACCOUNT: la copia de respaldo no se publica.'); return; }
   log('GasolCitys · copia de respaldo de precios ·', HOY, [DIR && 'carpeta ' + DIR, SA && 'Firebase'].filter(Boolean).join(' + '));
   const estado = (await leer('espejo-estado')) || {};
-  let hoy = null;
-  try { hoy = await desdeRest(); log('Ministerio (REST):', Object.values(hoy.porProv).reduce((a, l) => a + l.length, 0), 'gasolineras ·', hoy.fecha); }
-  catch (e) { log('Ministerio (REST) no responde:', e.message.slice(0, 120)); }
-  if (!hoy) { try { hoy = await desdeGeoportal(estado); } catch (e) { log('Geoportal no disponible:', e.message.slice(0, 160)); } }
-  const total = hoy ? Object.values(hoy.porProv).reduce((a, l) => a + l.length, 0) : 0;
-  if (!hoy || total < 5000 || Object.keys(hoy.porProv).length < 45) {
-    aviso('Sin precios nuevos (' + total + ' gasolineras): se mantiene la copia del ' + (estado.fecha || '—') + '.');
+  // Cadena de fuentes: se usa la primera que dé una lista completa (una lista vacía o a medias cuenta como fallo).
+  const cuenta = h => h ? Object.values(h.porProv).reduce((a, l) => a + l.length, 0) : 0;
+  const completa = h => cuenta(h) >= Math.max(5000, cuenta({ porProv: Object.fromEntries(Object.entries(estado.prov || {}).map(([k, n]) => [k, { length: n }])) }) * 0.8) && Object.keys(h.porProv).length >= 45;
+  const edad = () => estado.ts ? Date.now() - estado.ts : Infinity;
+  const FUENTES = [
+    ['Ministerio (REST)', () => desdeRest()],
+    ['Geoportal (listado)', () => desdeGeoportal(estado)],
+    ['Geoportal (buscador, servidor del Ministerio)', () => desdeBuscador(URLS.geoportal2), EDAD_BUSCADOR],
+    ['Geoportal (buscador)', () => desdeBuscador(URLS.geoportal), EDAD_BUSCADOR]
+  ];
+  let hoy = null; const fuentes = {}, saltar = (env.SALTAR_FUENTES || '').split(',').filter(Boolean); // SALTAR_FUENTES=0,1 (pruebas)
+  for (const [i, [nombre, fn, min]] of FUENTES.entries()) {
+    if (hoy || saltar.includes(String(i))) continue;
+    if (min && edad() < min) { fuentes[nombre] = 'no ha hecho falta (copia de hace ' + Math.round(edad() / 60e3) + ' min)'; log(nombre + ':', fuentes[nombre]); continue; }
+    try {
+      const h = await fn(); if (!completa(h)) throw new Error('lista incompleta: ' + cuenta(h) + ' gasolineras');
+      hoy = h; fuentes[nombre] = 'bien'; log(nombre + ':', cuenta(h), 'gasolineras ·', h.fecha);
+    } catch (e) { fuentes[nombre] = String(e.message || e).slice(0, 140); log(nombre, 'no sirve:', fuentes[nombre]); }
+  }
+  estado.fuentes = fuentes; // qué ha pasado con cada fuente en esta ejecución (lo lee la vigilancia)
+  const total = cuenta(hoy);
+  if (!hoy) {
+    aviso('Sin precios nuevos: se mantiene la copia del ' + (estado.fecha || '—') + '.');
   } else {
     const prevN = estado.prov || {}, nuevoN = Object.assign({}, prevN); let n = 0, kb = 0;
     await enParalelo(Object.keys(hoy.porProv).sort(), 6, async cc => {
