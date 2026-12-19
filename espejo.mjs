@@ -233,16 +233,18 @@ async function desdeBuscador(base) {
       try {
         const j = JSON.parse((await request(base + 'rest/busquedaEstaciones', { method: 'POST', headers: { 'Content-Type': 'application/json; charset=UTF-8' }, body: JSON.stringify({ tipoEstacion: 'EESS', idProvincia: cc, idProducto: +prod }), timeout: 30000 })).toString('utf8'));
         if (!Array.isArray(j.estaciones)) throw new Error('respuesta no válida');
+        // Todas las provincias venden gasolina 95 y diésel: una lista vacía de esos dos es un fallo pasajero (pasó el 19/12/2026 a las 12:18)
+        if (!j.estaciones.length && (+prod === 1 || +prod === 4)) throw new Error('lista vacía');
         return j.estaciones;
       } catch (e) { err = e; }
     }
     throw err;
   };
   if (!(await pedir('28', 1)).length) throw new Error('el buscador no da precios'); // sonda: Madrid, gasolina 95
-  const porId = {}, tareas = Object.keys(PROD_BUSCADOR).flatMap(p => PROVS.map(cc => [cc, p])); let fallos = 0;
-  await enParalelo(tareas, 4, async ([cc, prod]) => {
-    if (fallos > 25) return; // el servidor ha dejado de responder: no se insiste
-    let l; try { l = await pedir(cc, prod); } catch (e) { fallos++; return; }
+  const porId = {}; let tareas = Object.keys(PROD_BUSCADOR).flatMap(p => PROVS.map(cc => [cc, p])), fallos = 0, mal = [];
+  const pasada = () => enParalelo(tareas, 4, async ([cc, prod]) => {
+    if (fallos > 25) { mal.push([cc, prod]); return; } // el servidor ha dejado de responder: no se insiste en esta pasada
+    let l; try { l = await pedir(cc, prod); } catch (e) { if (e.message !== 'lista vacía') fallos++; mal.push([cc, prod]); return; }
     l.forEach(({ estacion: e, precio }) => {
       const v = mil(num(precio)); if (!e || !(+e.id > 0) || !v) return;
       const lat = +e.coordenadaY_dec, lon = +e.coordenadaX_dec, ok = okCoord(lat, lon);
@@ -250,8 +252,12 @@ async function desdeBuscador(base) {
       x.p[PROD_BUSCADOR[prod]] = v;
     });
   });
-  if (fallos > 5) throw new Error('el buscador ha fallado ' + fallos + ' veces: lista incompleta');
+  // Hasta tres pasadas: en la segunda y la tercera solo se repite lo que ha fallado
+  for (let k = 0; k < 3; k++) { if (k) { await new Promise(r => setTimeout(r, +(env.PAUSA_BUSCADOR || 20000))); tareas = mal; mal = []; fallos = 0; } await pasada(); if (!mal.length) break; log('Buscador: pasada', k + 1, '·', mal.length, 'consultas sin respuesta'); }
+  fallos = mal.length;
   const porProv = {}; Object.values(porId).forEach(({ cc, ...x }) => (porProv[cc] || (porProv[cc] = [])).push(x));
+  // Una provincia a la que le falta alguno de los cuatro carburantes principales no se publica: se queda con su última lista buena
+  new Set(mal.filter(([, p]) => ['1', '3', '4', '5'].includes(String(p))).map(([cc]) => cc)).forEach(cc => { delete porProv[cc]; });
   log('Buscador del Geoportal:', Object.keys(porId).length, 'gasolineras en', Math.round((Date.now() - t) / 1000), 's', fallos ? '· consultas fallidas: ' + fallos : '');
   return { fecha, fuente: 'geoportal-buscador', t, porProv };
 }
@@ -432,15 +438,20 @@ async function anotarHoy(hoy, estado) {
     ['Geoportal (buscador, servidor del Ministerio)', () => desdeBuscador(URLS.geoportal2), EDAD_BUSCADOR],
     ['Geoportal (buscador)', () => desdeBuscador(URLS.geoportal), EDAD_BUSCADOR]
   ];
-  let hoy = null; const fuentes = {}, saltar = (env.SALTAR_FUENTES || '').split(',').filter(Boolean); // SALTAR_FUENTES=0,1 (pruebas)
+  // Si ninguna fuente está completa, se aprovechan las provincias que sí han llegado enteras (las demás siguen con su última lista)
+  const enteras = h => Object.entries(h && h.porProv || {}).filter(([cc, l]) => estado.prov && estado.prov[cc] && l.length >= estado.prov[cc] * 0.8);
+  let hoy = null, parte = null; const fuentes = {}, saltar = (env.SALTAR_FUENTES || '').split(',').filter(Boolean); // SALTAR_FUENTES=0,1 (pruebas)
   for (const [i, [nombre, fn, min]] of FUENTES.entries()) {
     if (hoy || saltar.includes(String(i))) continue;
     if (min && edad() < min) { fuentes[nombre] = 'no ha hecho falta (copia de hace ' + Math.round(edad() / 60e3) + ' min)'; log(nombre + ':', fuentes[nombre]); continue; }
     try {
-      const h = await fn(); if (!completa(h)) throw new Error('lista incompleta: ' + cuenta(h) + ' gasolineras');
+      const h = await fn();
+      if (!completa(h)) { const E = enteras(h); if (E.length) parte = Object.assign({}, h, { porProv: Object.assign(Object.fromEntries(E), parte ? parte.porProv : {}) }); throw new Error('lista incompleta: ' + cuenta(h) + ' gasolineras, ' + E.length + ' provincias enteras'); }
       hoy = h; fuentes[nombre] = 'bien'; log(nombre + ':', cuenta(h), 'gasolineras ·', h.fecha);
     } catch (e) { fuentes[nombre] = String(e.message || e).slice(0, 140); log(nombre, 'no sirve:', fuentes[nombre]); }
   }
+  const aMedias = !hoy && parte; if (aMedias) hoy = parte;
+  estado.parcial = aMedias ? { n: Object.keys(parte.porProv).length, fecha: parte.fecha } : null;
   estado.fuentes = fuentes; // qué ha pasado con cada fuente en esta ejecución (lo lee la vigilancia)
   const total = cuenta(hoy);
   if (!hoy) {
@@ -452,7 +463,9 @@ async function anotarHoy(hoy, estado) {
       if (prevN[cc] && filas.length < prevN[cc] * 0.5) { log('  ' + cc + ': solo', filas.length, 'de', prevN[cc], 'gasolineras: se mantiene la copia anterior'); return; }
       const bytes = await escribir('espejo-' + cc, docProvincia(cc, filas, hoy.fecha, hoy.fuente, hoy.t)); kb += bytes / 1024; nuevoN[cc] = filas.length; n++;
     });
-    Object.assign(estado, { v: 1, fecha: hoy.fecha, ts: epochMadrid(hoy.fecha), t: hoy.t, fuente: hoy.fuente, prov: nuevoN });
+    // Con una lista a medias no se toca la hora general: así la próxima pasada lo vuelve a intentar y la vigilancia avisa si dura
+    if (aMedias) { estado.prov = nuevoN; aviso('Lista a medias: se renuevan ' + n + ' provincias y las demás siguen con su última lista.'); }
+    else Object.assign(estado, { v: 1, fecha: hoy.fecha, ts: epochMadrid(hoy.fecha), t: hoy.t, fuente: hoy.fuente, prov: nuevoN });
     log('Publicadas', n, 'provincias ·', total, 'gasolineras ·', Math.round(kb), 'KB · fuente:', hoy.fuente);
     try { await anotarHoy(hoy, estado); } catch (e) { aviso('Histórico propio con error: ' + e.message.slice(0, 160)); }
   }
