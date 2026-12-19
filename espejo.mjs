@@ -220,7 +220,7 @@ async function desdeGeoportal(estado) {
 // Es el buscador del mapa oficial: se pregunta provincia a provincia y carburante a carburante. Trae el código de cada
 // gasolinera y el precio de ese momento. Son unas 600 consultas pequeñas, así que solo se usa si lo demás falla y la
 // copia guardada tiene más de EDAD_BUSCADOR minutos. Se prueban los dos servidores del Geoportal.
-const EDAD_BUSCADOR = +(env.EDAD_BUSCADOR || 50) * 60e3;
+const EDAD_BUSCADOR = +(env.EDAD_BUSCADOR || 30) * 60e3;
 const PROD_BUSCADOR = { 1: 'gasolina 95 e5', 4: 'gasoleo a', 3: 'gasolina 98 e5', 5: 'gasoleo premium', 20: 'gasolina 95 e5 premium', 23: 'gasolina 95 e10', 21: 'gasolina 98 e10', 6: 'gasoleo b', 17: 'gases licuados del petroleo', 18: 'gas natural comprimido', 19: 'gas natural licuado', 26: 'adblue', 27: 'diesel renovable', 28: 'gasolina renovable' };
 const PROVS = Array.from({ length: 52 }, (_, i) => String(i + 1).padStart(2, '0'));
 const fechaMadrid = t => { const p = partesMadrid(t); return `${p.day}/${p.month}/${p.year} ${String(+p.hour % 24).padStart(2, '0')}:${p.minute}`; };
